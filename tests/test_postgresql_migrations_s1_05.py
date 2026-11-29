@@ -198,7 +198,7 @@ def test_3_to_14_pg_constraints_locking_concurrency_and_rollback(pg_server):
     alembic_command.upgrade(cfg, "head")
 
     eng = create_engine(db_url, pool_size=10, max_overflow=10)
-    SessionPG = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    SessionPG = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False, bind=eng)
 
     # Seed test salon, manager, service, inventory, customer
     db = SessionPG()
