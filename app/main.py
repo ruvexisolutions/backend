@@ -32,8 +32,26 @@ def ensure_schema_compatibility():
                         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64)"))
                     else:
                         conn.execute(text("ALTER TABLE users ADD COLUMN branch_id VARCHAR(64)"))
+            if "is_active" not in user_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
+                    else:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+            if "token_version" not in user_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1"))
+                    else:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
+            if "sessions_revoked_at" not in user_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_revoked_at TIMESTAMP"))
+                    else:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN sessions_revoked_at DATETIME"))
 
-        # Invitations branch_id
+        # Invitations branch_id & is_revoked
         if "invitations" in tables:
             inv_t_cols = [c["name"] for c in inspector.get_columns("invitations")]
             if "branch_id" not in inv_t_cols:
@@ -42,6 +60,12 @@ def ensure_schema_compatibility():
                         conn.execute(text("ALTER TABLE invitations ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64)"))
                     else:
                         conn.execute(text("ALTER TABLE invitations ADD COLUMN branch_id VARCHAR(64)"))
+            if "is_revoked" not in inv_t_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE invitations ADD COLUMN IF NOT EXISTS is_revoked BOOLEAN NOT NULL DEFAULT FALSE"))
+                    else:
+                        conn.execute(text("ALTER TABLE invitations ADD COLUMN is_revoked BOOLEAN NOT NULL DEFAULT 0"))
 
         # Staff branch_id
         if "staff" in tables:
@@ -373,12 +397,67 @@ def seed_outlookgood9_catalog_if_empty():
         db.close()
 
 
+EXPECTED_ALEMBIC_HEAD = "0002_s1_01_to_s1_04_integrity"
+
+
+def _is_production_env() -> bool:
+    return (
+        os.getenv("ENVIRONMENT", "").strip().lower() in ("production", "prod")
+        or os.getenv("ENV", "").strip().lower() in ("production", "prod")
+        or bool(os.getenv("RAILWAY_ENVIRONMENT"))
+    )
+
+
+def check_migration_status() -> dict:
+    """Inspects alembic_version without modifying schema or running migrations."""
+    try:
+        inspector = inspect(engine)
+        if not inspector.has_table("alembic_version"):
+            return {
+                "status": "uninitialized",
+                "current_revision": None,
+                "expected_revision": EXPECTED_ALEMBIC_HEAD,
+            }
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).fetchone()
+            current = row[0] if row else None
+        return {
+            "status": "current" if current == EXPECTED_ALEMBIC_HEAD else "behind",
+            "current_revision": current,
+            "expected_revision": EXPECTED_ALEMBIC_HEAD,
+        }
+    except Exception as ex:
+        return {
+            "status": "unknown",
+            "current_revision": None,
+            "expected_revision": EXPECTED_ALEMBIC_HEAD,
+            "error": str(ex),
+        }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Ensure tables exist
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_compatibility()
-    run_one_time_fresh_launch_wipe()
+    is_sqlite = engine.dialect.name == "sqlite"
+    is_prod = _is_production_env()
+    allow_runtime_ddl = os.getenv("ALLOW_RUNTIME_SCHEMA_SYNC", "").strip().lower() == "true"
+
+    if is_sqlite and not is_prod:
+        # Local SQLite dev/test convenience; production & PostgreSQL use Alembic migrations
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_compatibility()
+    elif allow_runtime_ddl and not is_prod:
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_compatibility()
+    else:
+        mig = check_migration_status()
+        if mig["status"] != "current":
+            print(
+                f"[Database Migration Warning] Alembic state is '{mig['status']}' "
+                f"(current={mig['current_revision']}, expected={mig['expected_revision']}). "
+                f"Run 'alembic upgrade head' explicitly."
+            )
+
+    # Never call destructive wipe_all_data() during normal application startup.
     seed_outlookgood9_catalog_if_empty()
     whatsapp_scheduler.start()
     yield
@@ -431,7 +510,12 @@ app.include_router(whatsapp_router)
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Health check endpoint used by uptime monitors and container orchestration."""
-    return {"status": "healthy", "service": "Ruvexi-api", "version": "1.0.0"}
+    return {
+        "status": "healthy",
+        "service": "Ruvexi-api",
+        "version": "1.0.0",
+        "migration_status": check_migration_status(),
+    }
 
 @app.get("/", tags=["Root"])
 async def root():
