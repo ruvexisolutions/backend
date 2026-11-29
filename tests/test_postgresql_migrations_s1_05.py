@@ -397,15 +397,6 @@ def test_3_to_14_pg_constraints_locking_concurrency_and_rollback(pg_server):
         stock_before = chk.query(InventoryModel).filter(InventoryModel.id == prod.id).first().current_stock
         chk.close()
 
-        fail_res = c_main.post(
-            "/api/v1/invoices",
-            headers=_h(tok),
-            json={
-                "customerId": cust.id,
-                "items": [{"id": prod.id, "type": "product", "quantity": 1}],  # 500
-                "paymentMethod": "WALLET",  # 500 left, let's do quantity=2? stock=1 -> 400; or wallet=500, service+prod=1500
-            },
-        )
         # Send service (1000) + prod (500) = 1500 > 500 wallet -> fails at wallet debit, must rollback invoice & stock
         fail_res2 = c_main.post(
             "/api/v1/invoices",
