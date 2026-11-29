@@ -238,7 +238,9 @@ def test_3_to_14_pg_constraints_locking_concurrency_and_rollback(pg_server):
         wallet_balance=1500.0,
         loyalty_points=0,
     )
-    db.add_all([salon, mgr, srv, prod, cust])
+    db.add(salon)
+    db.flush()
+    db.add_all([mgr, srv, prod, cust])
     db.commit()
     db.close()
 
