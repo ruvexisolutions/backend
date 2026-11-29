@@ -29,10 +29,18 @@ def upgrade() -> None:
     def has_tbl(name: str) -> bool:
         return False if is_offline else inspector.has_table(name)
 
-    # 1. Create baseline salons first (referenced by FKs) and other unmodified tables
+    # 1. Create unmodified baseline tables that do not depend on _S1_MODIFIED_TABLES first
+    deferred_tables = []
+    deferred_names = set()
     for table in Base.metadata.sorted_tables:
-        if table.name not in _S1_MODIFIED_TABLES:
-            table.create(bind, checkfirst=not is_offline)
+        if table.name in _S1_MODIFIED_TABLES:
+            continue
+        fk_targets = {fk.column.table.name for fk in table.foreign_keys}
+        if fk_targets & (_S1_MODIFIED_TABLES | deferred_names):
+            deferred_tables.append(table)
+            deferred_names.add(table.name)
+            continue
+        table.create(bind, checkfirst=not is_offline)
 
     # 2. Baseline users (pre-S1-01: without is_active, token_version, sessions_revoked_at)
     if not has_tbl("users"):
@@ -139,6 +147,10 @@ def upgrade() -> None:
         )
         op.create_index("ix_payments_salon_id", "payments", ["salon_id"], unique=False)
         op.create_index("ix_payments_invoice_id", "payments", ["invoice_id"], unique=False)
+
+    # 6. Create remaining unmodified tables that depend on baseline users/invoices/payments
+    for table in deferred_tables:
+        table.create(bind, checkfirst=not is_offline)
 
 
 def downgrade() -> None:
