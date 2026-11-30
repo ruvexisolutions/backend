@@ -739,6 +739,7 @@ def test_s2_03_live_postgresql_customer_intelligence():
     Requires TEST_POSTGRES_URL set to a disposable PostgreSQL 16.6 instance.
     """
     import sqlalchemy as sa
+    from sqlalchemy.engine import make_url
     from sqlalchemy.orm import sessionmaker as pg_sessionmaker
     from app.core.models import Base
 
@@ -750,14 +751,9 @@ def test_s2_03_live_postgresql_customer_intelligence():
     with root_engine.connect() as conn:
         conn.execute(sa.text(f"DROP DATABASE IF EXISTS {db_name}"))
         conn.execute(sa.text(f"CREATE DATABASE {db_name}"))
-    root_engine.dispose()
 
-    # Connect to the new database
-    if "dbname=" in pg_url or "postgresql://" in pg_url:
-        base = pg_url.rsplit("/", 1)[0]
-        test_url = f"{base}/{db_name}"
-    else:
-        test_url = pg_url
+    # Connect to the isolated test database (handles postgresql+psycopg2:// cleanly)
+    test_url = make_url(pg_url).set(database=db_name)
 
     engine = sa.create_engine(test_url, isolation_level="SERIALIZABLE")
     try:
@@ -821,3 +817,4 @@ def test_s2_03_live_postgresql_customer_intelligence():
         # Drop test database
         with root_engine.connect() as conn:
             conn.execute(sa.text(f"DROP DATABASE IF EXISTS {db_name}"))
+        root_engine.dispose()
