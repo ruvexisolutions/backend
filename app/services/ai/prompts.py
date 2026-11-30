@@ -105,6 +105,7 @@ class AIPromptRegistry:
             ),
         }
         from app.services.insights.schemas import BusinessInsightsAIOutput
+        from app.services.appointment_intelligence.schemas import AppointmentIntelligenceAIOutput
 
         self._by_id: Dict[str, PromptDefinition] = {
             "business_insights.executive_summary": PromptDefinition(
@@ -159,6 +160,92 @@ class AIPromptRegistry:
                 version="1.0.0",
                 system_instructions=f"{_BASE_SECURITY_PREAMBLE} Provide practical operational recommendations backed by valid metric_ids.",
                 output_schema=BusinessInsightsAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.executive_summary": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.executive_summary",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Summarize verified appointment demand, completion, cancellation, and no-show metrics. "
+                    "Never invent appointment counts, slots, or staff availability."
+                ),
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.peak_hour_analysis": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.peak_hour_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified peak-hour and weekday booking patterns.",
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.demand_forecast_explanation": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.demand_forecast_explanation",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Explain deterministic demand forecast estimates and explicitly note insufficient-data or forecast limitations."
+                ),
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.cancellation_analysis": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.cancellation_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Analyze verified cancellation counts and rates without inventing causes.",
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.no_show_analysis": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.no_show_analysis",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Analyze confirmed no-show patterns only; never classify unknown past outcomes as no-shows."
+                ),
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.capacity_recommendations": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.capacity_recommendations",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Identify underutilized hours and capacity gaps strictly from verified chair/opening-hour metrics; acknowledge missing staff shift data."
+                ),
+                output_schema=AppointmentIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-11-30",
+                updated_at="2026-11-30",
+            ),
+            "appointment_intelligence.staffing_recommendations": PromptDefinition(
+                feature=AIFeature.APPOINTMENT_INTELLIGENCE,
+                prompt_id="appointment_intelligence.staffing_recommendations",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Suggest high-level staffing reviews during verified peak hours without assuming unavailable shift/leave schedules."
+                ),
+                output_schema=AppointmentIntelligenceAIOutput,
                 supported_providers=("openai", "gemini"),
                 created_at="2026-11-30",
                 updated_at="2026-11-30",
