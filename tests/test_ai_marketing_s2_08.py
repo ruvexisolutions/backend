@@ -454,3 +454,234 @@ def test_s2_08_live_postgresql_ai_marketing():
         with root_engine.connect() as conn:
             conn.execute(sa.text(f"DROP DATABASE IF EXISTS {db_name}"))
         root_engine.dispose()
+
+
+class TestCompleteApprovalSnapshotHardening:
+    def test_approval_invalidated_by_campaign_template_offer_sender_and_schedule_mutations(self):
+        engine, Session = _make_sqlite_session()
+        db = Session()
+        toks = _seed_marketing_salons(db)
+        owner = db.query(UserModel).filter(UserModel.id == "usr_mkt_own_a").first()
+        from app.core.models import MarketingCampaignOfferModel, WhatsAppConnectionModel, WhatsAppTemplateModel
+        from app.services.ai_marketing.approval_service import (
+            approve_campaign,
+            compute_campaign_approval_hash,
+        )
+
+        sched_1 = (datetime.utcnow() + timedelta(hours=2)).replace(microsecond=0)
+        sched_2 = sched_1 + timedelta(hours=1)
+        offer = MarketingCampaignOfferModel(
+            id="ofr_snap_1", salon_id="sln_mkt_a", branch_id="br_mkt_a1",
+            name="20% Off Facial", offer_type="percentage_discount", discount_value=20.0,
+            applicable_service_ids_json=json.dumps(["svc_mkt_1"]),
+            valid_from=datetime.utcnow() - timedelta(days=1),
+            valid_until=datetime.utcnow() + timedelta(days=7),
+            is_active=True,
+        )
+        db.add(offer)
+        db.commit()
+
+        def override_db():
+            s = Session()
+            try:
+                yield s
+            finally:
+                s.close()
+
+        app.dependency_overrides[get_db] = override_db
+        try:
+            with TestClient(app) as client:
+                # 1. Configure campaign + offer + schedule BEFORE approval
+                c_res = client.post("/api/v1/ai/marketing/campaigns", json={
+                    "name": "Snapshot Hardening",
+                    "category": "reengagement",
+                    "branchId": "br_mkt_a1",
+                    "audienceFilter": {"segment": "inactive", "branch_id": "br_mkt_a1"},
+                    "templateId": "tpl_mkt_ok",
+                    "messageBody": "Enjoy 20% off your next facial!",
+                    "offerId": "ofr_snap_1",
+                    "scheduledAt": sched_1.isoformat(),
+                }, headers={"Authorization": f"Bearer {toks['owner_a_tok']}"})
+                assert c_res.status_code == 200
+                cid = c_res.json()["id"]
+
+                # Approve final configuration
+                app_res = client.post(f"/api/v1/ai/marketing/campaigns/{cid}/approve", headers={"Authorization": f"Bearer {toks['owner_a_tok']}"})
+                assert app_res.status_code == 200
+                assert app_res.json()["status"] == "APPROVED"
+
+                # Scheduling with the SAME scheduledAt preserves approval hash and moves to SCHEDULED
+                sch_same = client.post(f"/api/v1/ai/marketing/campaigns/{cid}/schedule", json={
+                    "scheduledAt": sched_1.isoformat(),
+                    "executeNow": False,
+                }, headers={"Authorization": f"Bearer {toks['owner_a_tok']}"})
+                assert sch_same.status_code == 200
+                assert sch_same.json()["campaign"]["status"] == "SCHEDULED"
+                assert sch_same.json()["reapprovalRequired"] is False
+
+                # Changing scheduledAt after approval MUST invalidate approval
+                sch_diff = client.post(f"/api/v1/ai/marketing/campaigns/{cid}/schedule", json={
+                    "scheduledAt": sched_2.isoformat(),
+                    "executeNow": False,
+                }, headers={"Authorization": f"Bearer {toks['owner_a_tok']}"})
+                assert sch_diff.status_code == 200
+                assert sch_diff.json()["reapprovalRequired"] is True
+                assert sch_diff.json()["campaign"]["status"] == "DRAFT"
+
+                # Re-approve with sched_2
+                assert client.post(f"/api/v1/ai/marketing/campaigns/{cid}/approve", headers={"Authorization": f"Bearer {toks['owner_a_tok']}"}).status_code == 200
+
+            # 2. Mutate individual snapshot components while keeping status=APPROVED and IDs unchanged -> must fail 409!
+            camp = db.query(MarketingCampaignModel).filter(MarketingCampaignModel.id == cid).first()
+            tpl = db.query(WhatsAppTemplateModel).filter(WhatsAppTemplateModel.id == "tpl_mkt_ok").first()
+            conn = db.query(WhatsAppConnectionModel).filter(WhatsAppConnectionModel.tenant_id == "sln_mkt_a").first()
+            ofr = db.query(MarketingCampaignOfferModel).filter(MarketingCampaignOfferModel.id == "ofr_snap_1").first()
+
+            mutations = [
+                ("version", camp, "version", 99),
+                ("message_body", camp, "message_body", "Enjoy 20% off your next facial! Updated"),
+                ("audience_filter_json", camp, "audience_filter_json", json.dumps({"segment": "loyal", "branch_id": "br_mkt_a1"})),
+                ("scheduled_at", camp, "scheduled_at", sched_2 + timedelta(minutes=15)),
+                ("daily_cap_per_customer", camp, "daily_cap_per_customer", 5),
+                ("quiet_hours_start", camp, "quiet_hours_start", 23),
+                ("template_name", tpl, "template_name", "luxe_winback_v2"),
+                ("template_language", tpl, "language", "hi_IN"),
+                ("template_body_preview", tpl, "body_preview", "New template body"),
+                ("offer_discount_value", ofr, "discount_value", 35.0),
+                ("offer_type", ofr, "offer_type", "flat_discount"),
+                ("offer_services", ofr, "applicable_service_ids_json", json.dumps(["svc_mkt_999"])),
+                ("offer_valid_until", ofr, "valid_until", datetime.utcnow() + timedelta(days=30)),
+                ("sender_phone_number_id", conn, "phone_number_id", "pnid_hijacked_999"),
+                ("sender_waba_id", conn, "waba_id", "waba_hijacked_999"),
+            ]
+
+            for label, obj, attr, new_val in mutations:
+                approve_campaign(db, campaign=camp, approver=owner)
+                db.commit()
+                orig_hash = camp.approval_hash
+                old_val = getattr(obj, attr)
+                setattr(obj, attr, new_val)
+                db.commit()
+
+                assert compute_campaign_approval_hash(camp, db=db) != orig_hash, f"Hash did not change on {label}"
+                with pytest.raises(Exception) as exc_info:
+                    asyncio.run(execute_campaign(db, campaign=camp, actor_user_id=owner.id, ignore_quiet_hours=True))
+                assert getattr(exc_info.value, "status_code", None) == 409, f"Expected 409 on {label}"
+
+                # Restore original field value for next mutation check
+                setattr(obj, attr, old_val)
+                db.commit()
+        finally:
+            app.dependency_overrides.clear()
+            db.close()
+            engine.dispose()
+
+    def test_multiworker_without_redis_fails_closed(self, monkeypatch):
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        monkeypatch.setenv("WEB_CONCURRENCY", "2")
+        with pytest.raises(Exception) as exc_info:
+            _acquire_campaign_lock("cmp_multiworker_guard")
+        assert getattr(exc_info.value, "status_code", None) == 503
+
+
+@pytest.mark.skipif(
+    not os.getenv("TEST_REDIS_URL"),
+    reason="TEST_REDIS_URL not set — skipping live Redis lease renewal test",
+)
+def test_s2_08_live_redis_lease_renewal_ownership_loss_and_stale_recovery(monkeypatch):
+    import time
+    import redis as redis_lib
+
+    monkeypatch.setenv("REDIS_URL", os.environ["TEST_REDIS_URL"])
+    raw_client = redis_lib.Redis.from_url(
+        os.environ["TEST_REDIS_URL"],
+        decode_responses=True,
+        protocol=2,
+        lib_name=None,
+        lib_version=None,
+    )
+    lease_key = "mkt_exec:cmp_redis_lease_test"
+    raw_client.delete(lease_key)
+
+    # 1. Long-running lease renewal + multi-worker exclusion (> original TTL 0.6s)
+    lease1 = _acquire_campaign_lock("cmp_redis_lease_test", lease_ttl_seconds=0.6, renewal_interval_seconds=0.15)
+    assert lease1 is not None
+    try:
+        assert _acquire_campaign_lock("cmp_redis_lease_test", lease_ttl_seconds=0.6, renewal_interval_seconds=0.15) is None
+        time.sleep(0.9)  # Exceeds initial 0.6s TTL; must stay alive via background heartbeat!
+        assert lease1.is_valid() is True
+        assert raw_client.get(lease_key) == lease1.token
+        assert _acquire_campaign_lock("cmp_redis_lease_test", lease_ttl_seconds=0.6, renewal_interval_seconds=0.15) is None
+
+        # 2. Token-safe release: overwriting key with another worker's token prevents lease1 from deleting it
+        raw_client.set(lease_key, "other_worker_token", px=5000)
+        assert lease1.is_valid() is False
+        lease1.release()
+        assert raw_client.get(lease_key) == "other_worker_token"
+    finally:
+        raw_client.delete(lease_key)
+
+    # 3. Ownership loss during execute_campaign stops further dispatch, and stale SENDING recovery avoids duplicates
+    engine, Session = _make_sqlite_session()
+    db = Session()
+    try:
+        _seed_marketing_salons(db)
+        from app.core.models import CustomerModel, MarketingConsentRecordModel
+        from app.services.ai_marketing.approval_service import approve_campaign
+        from app.services.whatsapp.message_router import whatsapp_message_router
+
+        # Add a second consented customer in br_mkt_a1
+        c2 = CustomerModel(
+            id="cst_mkt_extra", salon_id="sln_mkt_a", branch_id="br_mkt_a1",
+            name="Meera", phone="+919988770099", total_visits=1,
+            whatsapp_opt_in=True, whatsapp_marketing_opt_in=True,
+        )
+        db.add(c2)
+        db.add(MarketingConsentRecordModel(
+            salon_id="sln_mkt_a", customer_id="cst_mkt_extra", channel="whatsapp",
+            consent_category="promotional", consent_status="granted",
+            consent_source="test", consented_at=datetime.utcnow(),
+        ))
+        camp = MarketingCampaignModel(
+            id="cmp_lease_loss_1", salon_id="sln_mkt_a", branch_id="br_mkt_a1",
+            name="Lease Loss Recovery", category="reengagement",
+            audience_filter_json=json.dumps({"branch_id": "br_mkt_a1"}),
+            template_id="tpl_mkt_ok", message_body="Come back!",
+        )
+        db.add(camp)
+        db.commit()
+
+        owner = db.query(UserModel).filter(UserModel.id == "usr_mkt_own_a").first()
+        approve_campaign(db, campaign=camp, approver=owner)
+        db.commit()
+
+        sent_phones: list[str] = []
+        orig_route = whatsapp_message_router.route_and_send
+
+        async def mock_send_and_steal_after_first(*args, **kwargs):
+            sent_phones.append(kwargs["recipient_number"])
+            res = await orig_route(*args, **kwargs)
+            if len(sent_phones) == 1:
+                # Simulate another worker stealing / key loss during 1st provider call
+                raw_client.set("mkt_exec:cmp_lease_loss_1", "stolen_by_other_worker", px=5000)
+            return res
+
+        monkeypatch.setattr(whatsapp_message_router, "route_and_send", mock_send_and_steal_after_first)
+        with pytest.raises(Exception) as exc_info:
+            asyncio.run(execute_campaign(db, campaign=camp, actor_user_id=owner.id, ignore_quiet_hours=True))
+        assert getattr(exc_info.value, "status_code", None) == 409
+        assert len(sent_phones) == 1  # Stopped before 2nd recipient!
+        assert camp.status == "SENDING"
+
+        # Clear stolen lock (simulate expired lease) and recover stale SENDING campaign
+        raw_client.delete("mkt_exec:cmp_lease_loss_1")
+        monkeypatch.setattr(whatsapp_message_router, "route_and_send", orig_route)
+        rec = asyncio.run(execute_campaign(db, campaign=camp, actor_user_id=owner.id, ignore_quiet_hours=True))
+        assert rec["status"] == "COMPLETED"
+        assert rec["accepted"] == 1, f"rec={rec}, rcp_statuses={[ (r.customer_id, r.status, r.suppression_reason, r.failure_reason) for r in db.query(MarketingCampaignRecipientModel).filter(MarketingCampaignRecipientModel.campaign_id == camp.id).all() ]}"
+        assert db.query(WhatsAppMessageLogModel).filter(WhatsAppMessageLogModel.tenant_id == "sln_mkt_a").count() == 2
+    finally:
+        raw_client.delete("mkt_exec:cmp_lease_loss_1")
+        raw_client.close()
+        db.close()
+        engine.dispose()

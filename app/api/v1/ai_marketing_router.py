@@ -182,6 +182,13 @@ def create_campaign(
         template_id=payload.template_id,
         template_params_json=json.dumps(payload.template_params),
         offer_id=payload.offer_id,
+        scheduled_at=payload.scheduled_at.replace(tzinfo=None) if payload.scheduled_at and payload.scheduled_at.tzinfo else payload.scheduled_at,
+        quiet_hours_start=payload.quiet_hours_start if payload.quiet_hours_start is not None else 21,
+        quiet_hours_end=payload.quiet_hours_end if payload.quiet_hours_end is not None else 9,
+        daily_cap_per_customer=payload.daily_cap_per_customer if payload.daily_cap_per_customer is not None else 1,
+        weekly_cap_per_customer=payload.weekly_cap_per_customer if payload.weekly_cap_per_customer is not None else 2,
+        monthly_cap_per_customer=payload.monthly_cap_per_customer if payload.monthly_cap_per_customer is not None else 4,
+        min_interval_days=payload.min_interval_days if payload.min_interval_days is not None else 3,
     )
     db.add(camp)
     db.flush()
@@ -259,6 +266,24 @@ def update_campaign(
         camp.template_params_json = json.dumps(payload.template_params)
     if payload.offer_id is not None:
         camp.offer_id = payload.offer_id
+    if payload.scheduled_at is not None:
+        camp.scheduled_at = (
+            payload.scheduled_at.replace(tzinfo=None)
+            if payload.scheduled_at.tzinfo
+            else payload.scheduled_at
+        )
+    if payload.quiet_hours_start is not None:
+        camp.quiet_hours_start = payload.quiet_hours_start
+    if payload.quiet_hours_end is not None:
+        camp.quiet_hours_end = payload.quiet_hours_end
+    if payload.daily_cap_per_customer is not None:
+        camp.daily_cap_per_customer = payload.daily_cap_per_customer
+    if payload.weekly_cap_per_customer is not None:
+        camp.weekly_cap_per_customer = payload.weekly_cap_per_customer
+    if payload.monthly_cap_per_customer is not None:
+        camp.monthly_cap_per_customer = payload.monthly_cap_per_customer
+    if payload.min_interval_days is not None:
+        camp.min_interval_days = payload.min_interval_days
 
     offer = validate_offer_for_campaign(db, salon_id=salon.id, offer_id=camp.offer_id, branch_id=camp.branch_id)
     if payload.message_body is not None:
@@ -408,28 +433,45 @@ async def schedule_campaign_endpoint(
 ):
     user, salon = auth
     camp = _get_authorized_campaign(db, campaign_id=campaign_id, user=user, salon_id=salon.id)
-    if camp.status != "APPROVED":
-        raise HTTPException(status_code=400, detail="Campaign must be explicitly APPROVED before scheduling or execution.")
 
     if payload.execute_now:
+        if camp.status not in ("APPROVED", "SCHEDULED"):
+            raise HTTPException(status_code=400, detail="Campaign must be explicitly APPROVED before scheduling or execution.")
         res = await execute_campaign(db, campaign=camp, actor_user_id=user.id, ignore_quiet_hours=False)
         return {"campaign": camp.to_dict(), "execution": res}
 
+    if camp.status in ("SENDING", "COMPLETED", "CANCELLED"):
+        raise HTTPException(status_code=400, detail=f"Cannot schedule campaign in state '{camp.status}'.")
     if not payload.scheduled_at:
         raise HTTPException(status_code=400, detail="scheduledAt is required when executeNow is false.")
-    camp.scheduled_at = payload.scheduled_at
-    camp.status = "SCHEDULED"
-    db.add(
-        MarketingCampaignEventModel(
-            salon_id=salon.id,
-            campaign_id=camp.id,
-            actor_user_id=user.id,
-            event_type="campaign_scheduled",
-            details_json=json.dumps({"scheduledAt": camp.scheduled_at.isoformat()}),
-        )
+
+    new_sched = (
+        payload.scheduled_at.replace(tzinfo=None)
+        if payload.scheduled_at.tzinfo
+        else payload.scheduled_at
     )
+    if camp.status in ("APPROVED", "SCHEDULED"):
+        if camp.scheduled_at != new_sched:
+            invalidate_approval_on_edit(db, campaign=camp, actor_user_id=user.id, reason="schedule_changed")
+            camp.scheduled_at = new_sched
+            db.commit()
+            return {"campaign": camp.to_dict(), "reapprovalRequired": True}
+        camp.status = "SCHEDULED"
+        db.add(
+            MarketingCampaignEventModel(
+                salon_id=salon.id,
+                campaign_id=camp.id,
+                actor_user_id=user.id,
+                event_type="campaign_scheduled",
+                details_json=json.dumps({"scheduledAt": camp.scheduled_at.isoformat()}),
+            )
+        )
+        db.commit()
+        return {"campaign": camp.to_dict(), "reapprovalRequired": False}
+
+    camp.scheduled_at = new_sched
     db.commit()
-    return {"campaign": camp.to_dict()}
+    return {"campaign": camp.to_dict(), "reapprovalRequired": False}
 
 
 @ai_marketing_router.post("/campaigns/{campaign_id}/pause")

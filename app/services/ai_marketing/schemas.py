@@ -106,6 +106,13 @@ class CampaignCreateRequest(BaseModel):
     template_id: Optional[str] = Field(default=None, alias="templateId", max_length=64)
     template_params: List[str] = Field(default_factory=list, alias="templateParams", max_length=5)
     offer_id: Optional[str] = Field(default=None, alias="offerId", max_length=64)
+    scheduled_at: Optional[datetime] = Field(default=None, alias="scheduledAt")
+    quiet_hours_start: Optional[int] = Field(default=None, ge=0, le=23, alias="quietHoursStart")
+    quiet_hours_end: Optional[int] = Field(default=None, ge=0, le=23, alias="quietHoursEnd")
+    daily_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=20, alias="dailyCapPerCustomer")
+    weekly_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=50, alias="weeklyCapPerCustomer")
+    monthly_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=200, alias="monthlyCapPerCustomer")
+    min_interval_days: Optional[int] = Field(default=None, ge=0, le=90, alias="minIntervalDays")
 
 
 class CampaignUpdateRequest(BaseModel):
@@ -122,6 +129,13 @@ class CampaignUpdateRequest(BaseModel):
     template_id: Optional[str] = Field(default=None, alias="templateId", max_length=64)
     template_params: Optional[List[str]] = Field(default=None, alias="templateParams", max_length=5)
     offer_id: Optional[str] = Field(default=None, alias="offerId", max_length=64)
+    scheduled_at: Optional[datetime] = Field(default=None, alias="scheduledAt")
+    quiet_hours_start: Optional[int] = Field(default=None, ge=0, le=23, alias="quietHoursStart")
+    quiet_hours_end: Optional[int] = Field(default=None, ge=0, le=23, alias="quietHoursEnd")
+    daily_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=20, alias="dailyCapPerCustomer")
+    weekly_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=50, alias="weeklyCapPerCustomer")
+    monthly_cap_per_customer: Optional[int] = Field(default=None, ge=1, le=200, alias="monthlyCapPerCustomer")
+    min_interval_days: Optional[int] = Field(default=None, ge=0, le=90, alias="minIntervalDays")
 
 
 class CampaignContentGenerateRequest(BaseModel):

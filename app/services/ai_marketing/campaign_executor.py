@@ -3,9 +3,10 @@
 import json
 import os
 import threading
+import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.models import (
@@ -41,10 +42,160 @@ except Exception:  # pragma: no cover
 _LOCAL_EXEC_LOCKS: Dict[str, threading.Lock] = {}
 _LOCAL_EXEC_META_LOCK = threading.Lock()
 
+DEFAULT_LEASE_TTL_SECONDS = 30.0
 
-def _acquire_campaign_lock(campaign_id: str) -> Optional[Any]:
+_LUA_RENEW_LEASE = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("pexpire", KEYS[1], ARGV[2])
+else
+    return 0
+end
+"""
+
+_LUA_RELEASE_LEASE = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
+
+def _require_redis_for_prod_or_multiworker() -> None:
+    env_name = (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or os.getenv("ENV") or "").strip().lower()
+    if env_name in ("production", "prod"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="REDIS_URL must be configured for production campaign execution.",
+        )
+    for env_key in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "WORKERS"):
+        raw = (os.getenv(env_key) or "").strip()
+        if raw.isdigit() and int(raw) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="REDIS_URL must be configured for multi-worker campaign execution.",
+            )
+
+
+class CampaignExecutionLease:
+    """Renewable, token-safe distributed lease for campaign execution."""
+
+    def __init__(
+        self,
+        *,
+        kind: str,
+        key: str,
+        token: str,
+        ttl_seconds: float,
+        renewal_interval_seconds: float,
+        client: Any = None,
+        local_lock: Optional[threading.Lock] = None,
+    ) -> None:
+        self.kind = kind
+        self.key = key
+        self.token = token
+        self.ttl_ms = max(100, int(round(ttl_seconds * 1000)))
+        self.renewal_interval_seconds = max(0.05, float(renewal_interval_seconds))
+        self.client = client
+        self.local_lock = local_lock
+        self.lost = False
+        self._released = False
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+
+    def start_heartbeat(self) -> None:
+        if self.kind != "redis" or self.client is None:
+            return
+        if self._heartbeat_thread is not None:
+            return
+        t = threading.Thread(target=self._heartbeat_loop, name=f"lease-{self.key}", daemon=True)
+        self._heartbeat_thread = t
+        t.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(self.renewal_interval_seconds):
+            if not self.renew():
+                break
+
+    def renew(self) -> bool:
+        with self._state_lock:
+            if self._released or self.lost:
+                return False
+            if self.kind != "redis" or self.client is None:
+                return True
+            try:
+                res = self.client.eval(_LUA_RENEW_LEASE, 1, self.key, self.token, str(self.ttl_ms))
+                if int(res or 0) != 1:
+                    self.lost = True
+                    return False
+                return True
+            except Exception:
+                self.lost = True
+                return False
+
+    def is_valid(self) -> bool:
+        with self._state_lock:
+            if self._released or self.lost:
+                return False
+            if self.kind == "redis" and self.client is not None:
+                try:
+                    current = self.client.get(self.key)
+                    if current != self.token:
+                        self.lost = True
+                        return False
+                except Exception:
+                    self.lost = True
+                    return False
+            return True
+
+    def release(self) -> None:
+        self._stop_event.set()
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            if threading.current_thread() is not self._heartbeat_thread:
+                self._heartbeat_thread.join(timeout=1.0)
+        with self._state_lock:
+            if self._released:
+                return
+            self._released = True
+            if self.kind == "redis" and self.client is not None:
+                try:
+                    self.client.eval(_LUA_RELEASE_LEASE, 1, self.key, self.token)
+                except Exception:
+                    pass
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+            elif self.local_lock is not None:
+                try:
+                    self.local_lock.release()
+                except Exception:
+                    pass
+
+
+def _acquire_campaign_lock(
+    campaign_id: str,
+    *,
+    lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS,
+    renewal_interval_seconds: Optional[float] = None,
+) -> Optional[CampaignExecutionLease]:
     redis_url = (os.getenv("REDIS_URL") or "").strip()
-    if redis_url and redis is not None:
+    ttl_sec = max(0.2, float(lease_ttl_seconds))
+    renew_sec = (
+        float(renewal_interval_seconds)
+        if renewal_interval_seconds is not None
+        else max(0.05, ttl_sec / 3.0)
+    )
+    key = f"mkt_exec:{campaign_id}"
+    token = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
+
+    if redis_url:
+        if redis is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Redis client library is unavailable.",
+            )
         client = redis.Redis.from_url(
             redis_url,
             decode_responses=True,
@@ -54,31 +205,45 @@ def _acquire_campaign_lock(campaign_id: str) -> Optional[Any]:
             socket_connect_timeout=2.0,
             socket_timeout=2.0,
         )
-        lock = client.lock(f"mkt_exec:{campaign_id}", timeout=60, blocking_timeout=0)
-        if not lock.acquire(blocking=False):
+        ttl_ms = max(100, int(round(ttl_sec * 1000)))
+        acquired = client.set(key, token, nx=True, px=ttl_ms)
+        if not acquired:
+            try:
+                client.close()
+            except Exception:
+                pass
             return None
-        return ("redis", lock, client)
+        lease = CampaignExecutionLease(
+            kind="redis",
+            key=key,
+            token=token,
+            ttl_seconds=ttl_sec,
+            renewal_interval_seconds=renew_sec,
+            client=client,
+        )
+        lease.start_heartbeat()
+        return lease
 
+    _require_redis_for_prod_or_multiworker()
     with _LOCAL_EXEC_META_LOCK:
         lk = _LOCAL_EXEC_LOCKS.setdefault(campaign_id, threading.Lock())
     if not lk.acquire(blocking=False):
         return None
-    return ("local", lk, None)
+    return CampaignExecutionLease(
+        kind="local",
+        key=key,
+        token=token,
+        ttl_seconds=ttl_sec,
+        renewal_interval_seconds=renew_sec,
+        local_lock=lk,
+    )
 
 
 def _release_campaign_lock(handle: Any) -> None:
-    if not handle:
+    if handle is None:
         return
-    kind, lock, client = handle
-    try:
-        lock.release()
-    except Exception:
-        pass
-    if kind == "redis" and client is not None:
-        try:
-            client.close()
-        except Exception:
-            pass
+    if isinstance(handle, CampaignExecutionLease):
+        handle.release()
 
 
 def _render_template_params(campaign: MarketingCampaignModel, customer: CustomerModel, salon: SalonModel) -> List[str]:
@@ -123,7 +288,7 @@ async def execute_campaign(
             detail=f"Campaign must be APPROVED or SCHEDULED to execute (current state: {campaign.status}).",
         )
 
-    expected_hash = compute_campaign_approval_hash(campaign)
+    expected_hash = compute_campaign_approval_hash(campaign, db=db)
     if not campaign.approval_hash or campaign.approval_hash != expected_hash:
         raise HTTPException(
             status_code=409,
@@ -151,14 +316,25 @@ async def execute_campaign(
     tpl = validate_marketing_template(db, salon_id=salon.id, template_id=campaign.template_id)
     validate_offer_for_campaign(db, salon_id=salon.id, offer_id=campaign.offer_id, branch_id=campaign.branch_id)
 
-    lock_handle = _acquire_campaign_lock(campaign.id)
-    if not lock_handle:
+    lease = _acquire_campaign_lock(campaign.id)
+    if not lease:
         raise HTTPException(status_code=409, detail="Campaign execution is already in progress.")
 
     try:
+        was_stale_sending = campaign.status == "SENDING"
         now = datetime.utcnow()
         campaign.status = "SENDING"
         campaign.started_at = campaign.started_at or now
+        if was_stale_sending:
+            db.add(
+                MarketingCampaignEventModel(
+                    salon_id=salon.id,
+                    campaign_id=campaign.id,
+                    actor_user_id=actor_user_id,
+                    event_type="campaign_stale_recovery",
+                    details_json=json.dumps({"recoveredAt": now.isoformat(), "leaseToken": lease.token}),
+                )
+            )
         db.flush()
 
         # Build outbox recipients deterministically if not yet materialized
@@ -196,6 +372,22 @@ async def execute_campaign(
         failed = 0
 
         for rcp in existing_rcps:
+            if not lease.is_valid():
+                db.add(
+                    MarketingCampaignEventModel(
+                        salon_id=salon.id,
+                        campaign_id=campaign.id,
+                        actor_user_id=actor_user_id,
+                        event_type="campaign_lease_lost",
+                        details_json=json.dumps({"acceptedBeforeLoss": accepted}),
+                    )
+                )
+                db.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail="Campaign execution lease lost; aborting remaining dispatch.",
+                )
+
             # Refresh campaign status each iteration to honor pause/cancel immediately
             db.refresh(campaign)
             if campaign.status in ("PAUSED", "CANCELLED"):
@@ -265,6 +457,23 @@ async def execute_campaign(
                 rcp.failure_reason = str(send_res.get("error") or "Provider dispatch failed")
                 failed += 1
 
+            db.commit()
+            if not lease.is_valid():
+                db.add(
+                    MarketingCampaignEventModel(
+                        salon_id=salon.id,
+                        campaign_id=campaign.id,
+                        actor_user_id=actor_user_id,
+                        event_type="campaign_lease_lost",
+                        details_json=json.dumps({"acceptedBeforeLoss": accepted}),
+                    )
+                )
+                db.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail="Campaign execution lease lost during provider call; aborting remaining dispatch.",
+                )
+
         db.refresh(campaign)
         if campaign.status not in ("PAUSED", "CANCELLED"):
             if failed > 0 and accepted > 0:
@@ -293,4 +502,4 @@ async def execute_campaign(
             "failed": failed,
         }
     finally:
-        _release_campaign_lock(lock_handle)
+        _release_campaign_lock(lease)
