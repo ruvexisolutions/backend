@@ -493,7 +493,7 @@ def test_s2_01_live_postgresql_migration_and_schema():
     fresh_cfg = _cfg(fresh_url)
     alembic_command.upgrade(fresh_cfg, "head")
     expected_heads = tuple(ScriptDirectory.from_config(fresh_cfg).get_heads())
-    assert expected_heads == ("0003_s2_01_ai_foundation",)
+    assert expected_heads == ("0004_s2_07_ai_receptionist",)
 
     eng = create_engine(fresh_url)
     with eng.connect() as conn:

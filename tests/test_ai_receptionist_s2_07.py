@@ -463,7 +463,15 @@ def test_s2_07_live_postgresql_ai_receptionist():
     test_url = make_url(pg_url).set(database=db_name)
     engine = sa.create_engine(test_url, isolation_level="SERIALIZABLE")
     try:
-        Base.metadata.create_all(engine)
+        from alembic import command as alembic_command
+        from alembic.config import Config as AlembicConfig
+        cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+        cfg.set_main_option("sqlalchemy.url", test_url.render_as_string(hide_password=False).replace("%", "%%"))
+        alembic_command.upgrade(cfg, "head")
+        alembic_command.downgrade(cfg, "0003_s2_01_ai_foundation")
+        alembic_command.upgrade(cfg, "head")
+
         Session = pg_sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
         db = Session()
         try:
