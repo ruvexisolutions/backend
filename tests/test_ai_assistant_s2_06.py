@@ -147,7 +147,9 @@ def _seed_assistant_salon(db):
         item_name="Keratin Serum", change_qty=-2, previous_stock=4, new_stock=2,
         reason="sale_invoice_RVX-AST-1", performed_by="POS", created_at=now,
     )
-    db.add_all([cust, inv, apt, item, ledger])
+    db.add_all([cust, inv, apt, item])
+    db.flush()
+    db.add(ledger)
     db.commit()
 
     return {
