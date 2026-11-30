@@ -107,6 +107,10 @@ class AIPromptRegistry:
         from app.services.insights.schemas import BusinessInsightsAIOutput
         from app.services.appointment_intelligence.schemas import AppointmentIntelligenceAIOutput
         from app.services.inventory_intelligence.schemas import InventoryIntelligenceAIOutput
+        from app.services.ai_assistant.schemas import (
+            AssistantPlanOutput,
+            AssistantSynthesisOutput,
+        )
 
         self._by_id: Dict[str, PromptDefinition] = {
             "business_insights.executive_summary": PromptDefinition(
@@ -321,6 +325,69 @@ class AIPromptRegistry:
                 version="1.0.0",
                 system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified overstock items conservatively without inferring expiry dates.",
                 output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "assistant.system": PromptDefinition(
+                feature=AIFeature.ASSISTANT,
+                prompt_id="assistant.system",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "You are the RUVEXI AI Business Assistant (read-only). Only cite facts returned by approved backend tools. "
+                    "Never execute mutations, invent numbers, expose PII/cost/supplier secrets, or bypass tenant/branch boundaries."
+                ),
+                output_schema=AssistantSynthesisOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "assistant.intent_classification": PromptDefinition(
+                feature=AIFeature.ASSISTANT,
+                prompt_id="assistant.intent_classification",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Classify the salon owner/manager question and select up to 4 approved read-only tools.",
+                output_schema=AssistantPlanOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "assistant.tool_selection": PromptDefinition(
+                feature=AIFeature.ASSISTANT,
+                prompt_id="assistant.tool_selection",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Select up to 4 approved read-only tools from available_tools to answer the question, "
+                    "or set clarification_needed=true if the reporting period or question is ambiguous."
+                ),
+                output_schema=AssistantPlanOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "assistant.tool_result_synthesis": PromptDefinition(
+                feature=AIFeature.ASSISTANT,
+                prompt_id="assistant.tool_result_synthesis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Synthesize verified tool_results into observations and recommendations citing verified_metric_ids.",
+                output_schema=AssistantSynthesisOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "assistant.final_response": PromptDefinition(
+                feature=AIFeature.ASSISTANT,
+                prompt_id="assistant.final_response",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Produce an evidence-backed answer strictly grounded in tool_results. "
+                    "Cite only metric IDs present in verified_metric_ids, distinguish estimates from actuals, "
+                    "and clearly state any limitations or missing data."
+                ),
+                output_schema=AssistantSynthesisOutput,
                 supported_providers=("openai", "gemini"),
                 created_at="2026-12-01",
                 updated_at="2026-12-01",
