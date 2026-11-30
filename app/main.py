@@ -511,12 +511,14 @@ async def add_security_headers(request: Request, call_next):
 
 from app.api.v1.ai_router import ai_router
 from app.api.v1.insights_router import insights_router
+from app.api.v1.customer_router import customer_router
 
 # Include v1 endpoints
 app.include_router(api_v1_router)
 app.include_router(whatsapp_router)
 app.include_router(ai_router)
 app.include_router(insights_router)
+app.include_router(customer_router)
 
 @app.get("/health", tags=["Health"])
 async def health_check():
