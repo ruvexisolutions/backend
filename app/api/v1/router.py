@@ -6505,54 +6505,59 @@ def meta_webhook_verification(request: Request):
 
 
 @router.post("/ai/generate", tags=["AI"])
-async def generate_ai_content(
+def generate_ai_content(
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    db: Session = Depends(get_db),
 ):
     """
-    Authenticated server-side Gemini proxy reading GEMINI_API_KEY strictly from Railway environment.
-    Zero private AI keys exist in frontend code or client bundles.
+    Authenticated server-side AI endpoint routed through the provider-independent AIOrchestrator.
+    Rejects client-supplied tenant/provider/model overrides and enforces quotas & sanitization.
     """
+    from app.services.ai.orchestrator import AIOrchestrator
+    from app.services.ai.schemas import AIFeature, AIProviderError
+
+    user, salon = context
     prompt = str(payload.get("prompt") or "").strip()
-    system_instruction = str(payload.get("systemInstruction") or "").strip()
     if not prompt or len(prompt) > 8000:
         raise HTTPException(status_code=400, detail="Valid prompt under 8,000 characters is required.")
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail="GEMINI_API_KEY is not configured in Railway backend environment.",
+    raw_feature = str(payload.get("feature") or AIFeature.ASSISTANT.value).strip()
+    try:
+        feature = AIFeature(raw_feature)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid AI feature identifier.")
+
+    requested_branch_id = payload.get("branchId") or payload.get("branch_id")
+    extra_context = payload.get("context") if isinstance(payload.get("context"), dict) else None
+
+    orchestrator = AIOrchestrator()
+    try:
+        result = orchestrator.generate(
+            db=db,
+            user=user,
+            salon=salon,
+            feature=feature,
+            user_prompt=prompt,
+            context=extra_context,
+            requested_branch_id=requested_branch_id,
+            raw_payload=payload,
         )
+    except AIProviderError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.message)
 
-    body: Dict[str, Any] = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1000},
+    text_out = str(result.output.get("reply") or result.output.get("summary") or "").strip()
+    return {
+        "success": True,
+        "text": text_out,
+        "data": result.output,
+        "feature": result.feature.value,
+        "provider": result.provider,
+        "model": result.model,
+        "promptVersion": result.prompt_version,
+        "usage": result.usage.model_dump(),
+        "fallbackUsed": result.fallback_used,
     }
-    if system_instruction:
-        body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        last_status = 500
-        last_err = "AI generation failed"
-        for model in ("gemini-2.0-flash", "gemini-1.5-flash"):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            resp = await client.post(url, params={"key": api_key}, json=body)
-            if resp.status_code == 200:
-                data = resp.json()
-                text_out = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                )
-                return {"success": True, "text": str(text_out).strip()}
-            last_status = resp.status_code
-            last_err = resp.text
-            if resp.status_code != 404:
-                break
-
-    raise HTTPException(status_code=last_status, detail=last_err)
 
 
 @router.post("/whatsapp/webhook", tags=["WhatsApp"])

@@ -1229,3 +1229,88 @@ class WhatsAppAuditLogModel(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+# ============================================================================
+# S2-01 AI Foundation Models (Usage, Cost, Quotas & Security Audit)
+# ============================================================================
+
+class AIUsageRecordModel(Base):
+    """Tenant-scoped AI usage, token accounting, and cost tracking record."""
+    __tablename__ = "ai_usage_records"
+    __table_args__ = (
+        Index("ix_ai_usage_tenant_created", "tenant_id", "created_at"),
+        Index("ix_ai_usage_tenant_user_created", "tenant_id", "user_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"aiu_{uuid.uuid4().hex[:12]}")
+    tenant_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    feature = Column(String(64), nullable=False, index=True)
+    prompt_id = Column(String(64), nullable=False, default="")
+    prompt_version = Column(String(32), nullable=False, default="")
+    provider = Column(String(32), nullable=False, default="")
+    model = Column(String(128), nullable=False, default="")
+    input_tokens = Column(Integer, nullable=False, default=0)
+    output_tokens = Column(Integer, nullable=False, default=0)
+    estimated_cost = Column(Float, nullable=True)  # None when pricing is unknown
+    pricing_known = Column(Boolean, nullable=False, default=False)
+    duration_ms = Column(Integer, nullable=False, default=0)
+    success = Column(Boolean, nullable=False, default=False)
+    failure_category = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "tenantId": self.tenant_id,
+            "userId": self.user_id,
+            "branchId": self.branch_id,
+            "feature": self.feature,
+            "promptId": self.prompt_id,
+            "promptVersion": self.prompt_version,
+            "provider": self.provider,
+            "model": self.model,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "estimatedCost": self.estimated_cost,
+            "pricingKnown": self.pricing_known,
+            "durationMs": self.duration_ms,
+            "success": self.success,
+            "failureCategory": self.failure_category,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AIAuditLogModel(Base):
+    """Security audit log for AI events. Never stores raw prompts, responses, or secrets."""
+    __tablename__ = "ai_audit_logs"
+    __table_args__ = (
+        Index("ix_ai_audit_tenant_created", "tenant_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"aia_{uuid.uuid4().hex[:12]}")
+    tenant_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    feature = Column(String(64), nullable=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    provider = Column(String(32), nullable=True)
+    model = Column(String(128), nullable=True)
+    outcome = Column(String(32), nullable=False)
+    detail_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "tenantId": self.tenant_id,
+            "userId": self.user_id,
+            "feature": self.feature,
+            "eventType": self.event_type,
+            "provider": self.provider,
+            "model": self.model,
+            "outcome": self.outcome,
+            "detailCode": self.detail_code,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+

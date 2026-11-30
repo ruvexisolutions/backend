@@ -17,8 +17,17 @@ down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-# Tables whose columns/constraints were modified in S1-01..S1-04
-_S1_MODIFIED_TABLES = {"users", "invitations", "invoices", "payments", "wallet_transactions", "refunds"}
+# Tables whose columns/constraints were modified in S1-01..S1-04 or introduced in later revisions
+_S1_MODIFIED_TABLES = {
+    "users",
+    "invitations",
+    "invoices",
+    "payments",
+    "wallet_transactions",
+    "refunds",
+    "ai_usage_records",
+    "ai_audit_logs",
+}
 
 
 def upgrade() -> None:

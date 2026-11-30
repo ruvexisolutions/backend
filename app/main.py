@@ -397,7 +397,7 @@ def seed_outlookgood9_catalog_if_empty():
         db.close()
 
 
-EXPECTED_ALEMBIC_HEAD = "0002_s1_01_to_s1_04_integrity"
+EXPECTED_ALEMBIC_HEAD = "0003_s2_01_ai_foundation"
 
 
 def _is_production_env() -> bool:
@@ -459,6 +459,12 @@ async def lifespan(app: FastAPI):
 
     # Never call destructive wipe_all_data() during normal application startup.
     seed_outlookgood9_catalog_if_empty()
+
+    from app.services.ai.config import AISettings
+    ai_ok, ai_issues = AISettings.from_env().validate_config()
+    if not ai_ok:
+        print(f"[AI Config Notice] {'; '.join(ai_issues)}")
+
     whatsapp_scheduler.start()
     yield
     await whatsapp_scheduler.stop()
@@ -503,9 +509,14 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     return response
 
+from app.api.v1.ai_router import ai_router
+from app.api.v1.insights_router import insights_router
+
 # Include v1 endpoints
 app.include_router(api_v1_router)
 app.include_router(whatsapp_router)
+app.include_router(ai_router)
+app.include_router(insights_router)
 
 @app.get("/health", tags=["Health"])
 async def health_check():

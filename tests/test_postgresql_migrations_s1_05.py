@@ -499,7 +499,7 @@ def test_16_startup_migration_visibility_and_no_wipe(client, monkeypatch, tmp_pa
     assert h_res.status_code == 200
     body = h_res.json()
     assert "migration_status" in body
-    assert body["migration_status"]["expected_revision"] == "0002_s1_01_to_s1_04_integrity"
+    assert body["migration_status"]["expected_revision"] == main_mod.EXPECTED_ALEMBIC_HEAD
     assert "postgresql" not in str(body).lower()
     assert "password" not in str(body).lower()
 
