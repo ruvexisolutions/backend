@@ -1,6 +1,6 @@
 """S2-08 AI Automated Marketing Campaigns tables.
 
-Revision ID: 0005_s2_08_ai_marketing_campaigns
+Revision ID: 0005_s2_08_ai_marketing
 Revises: 0004_s2_07_ai_receptionist
 Create Date: 2026-12-01 04:05:00
 """
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy import inspect
 
 
-revision: str = "0005_s2_08_ai_marketing_campaigns"
+revision: str = "0005_s2_08_ai_marketing"
 down_revision: Union[str, Sequence[str], None] = "0004_s2_07_ai_receptionist"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
