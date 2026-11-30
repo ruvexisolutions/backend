@@ -83,13 +83,15 @@ class AIOrchestrator:
             db=db,
         )
 
+        actor_user_id = None if getattr(user, "is_customer_actor", False) else getattr(user, "id", None)
+
         if not self.settings.ai_enabled:
             record_ai_audit_event(
                 db,
                 event_type="ai_disabled",
                 outcome="denied",
                 tenant_id=salon.id,
-                user_id=user.id,
+                user_id=actor_user_id,
                 feature=feature.value,
                 detail_code=AIErrorCode.AI_DISABLED.value,
             )
@@ -111,7 +113,7 @@ class AIOrchestrator:
             db=db,
             settings=self.settings,
             tenant_id=salon.id,
-            user_id=user.id,
+            user_id=actor_user_id,
             branch_id=authorized_branch_id,
             feature=feature.value,
             prompt_id=prompt_def.prompt_id,
@@ -187,7 +189,7 @@ class AIOrchestrator:
                     event_type="generation_succeeded",
                     outcome="success",
                     tenant_id=salon.id,
-                    user_id=user.id,
+                    user_id=actor_user_id,
                     feature=feature.value,
                     provider=target.provider,
                     model=target.model,
@@ -231,7 +233,7 @@ class AIOrchestrator:
             event_type="generation_failed",
             outcome="failure",
             tenant_id=salon.id,
-            user_id=user.id,
+            user_id=actor_user_id,
             feature=feature.value,
             provider=final_err.provider,
             detail_code=final_err.code.value,

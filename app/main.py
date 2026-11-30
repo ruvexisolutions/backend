@@ -515,6 +515,7 @@ from app.api.v1.customer_router import customer_router
 from app.api.v1.appointment_router import appointment_router
 from app.api.v1.inventory_router import inventory_router
 from app.api.v1.assistant_router import assistant_router
+from app.api.v1.ai_receptionist_router import ai_receptionist_router
 
 # Include v1 endpoints
 app.include_router(api_v1_router)
@@ -525,6 +526,7 @@ app.include_router(customer_router)
 app.include_router(appointment_router)
 app.include_router(inventory_router)
 app.include_router(assistant_router)
+app.include_router(ai_receptionist_router)
 
 @app.get("/health", tags=["Health"])
 async def health_check():

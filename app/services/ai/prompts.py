@@ -104,6 +104,23 @@ class AIPromptRegistry:
                 updated_at="2026-11-30",
             ),
         }
+        from app.services.ai_receptionist.schemas import (
+            ReceptionistPlanOutput,
+            ReceptionistReplyOutput,
+        )
+        self._prompts[AIFeature.RECEPTIONIST] = PromptDefinition(
+            feature=AIFeature.RECEPTIONIST,
+            prompt_id="receptionist.system",
+            version="1.0.0",
+            system_instructions=(
+                f"{_BASE_SECURITY_PREAMBLE} "
+                "You are the polite, concise AI Receptionist for this salon. Answer strictly using verified salon tool data."
+            ),
+            output_schema=ReceptionistReplyOutput,
+            supported_providers=("openai", "gemini"),
+            created_at="2026-12-01",
+            updated_at="2026-12-01",
+        )
         from app.services.insights.schemas import BusinessInsightsAIOutput
         from app.services.appointment_intelligence.schemas import AppointmentIntelligenceAIOutput
         from app.services.inventory_intelligence.schemas import InventoryIntelligenceAIOutput
@@ -388,6 +405,100 @@ class AIPromptRegistry:
                     "and clearly state any limitations or missing data."
                 ),
                 output_schema=AssistantSynthesisOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.system": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.system",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "You are the polite, concise AI Receptionist for this salon. Answer strictly using verified salon tool data. "
+                    "Never invent prices, opening hours, or slots, and never expose PII or owner analytics."
+                ),
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.intent_classification": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.intent_classification",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Classify the customer's intent and select up to 3 read-only receptionist tools.",
+                output_schema=ReceptionistPlanOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.service_enquiry": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.service_enquiry",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Answer service, price, and duration questions strictly from tool_results.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.availability": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.availability",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Present only real available appointment slots returned in tool_results.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.booking_details": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.booking_details",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Collect missing booking fields (service, date, time, branch, name/phone) concisely.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.booking_confirmation": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.booking_confirmation",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Summarize salon, branch, service, date, time, price, and policies, and ask for explicit confirmation.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.post_booking": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.post_booking",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Confirm the backend-created appointment reference and details accurately.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.human_handoff": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.human_handoff",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Acknowledge that the conversation is being connected to a salon team member.",
+                output_schema=ReceptionistReplyOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "receptionist.response_validation": PromptDefinition(
+                feature=AIFeature.RECEPTIONIST,
+                prompt_id="receptionist.response_validation",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Produce a polite, concise, fact-grounded receptionist response.",
+                output_schema=ReceptionistReplyOutput,
                 supported_providers=("openai", "gemini"),
                 created_at="2026-12-01",
                 updated_at="2026-12-01",

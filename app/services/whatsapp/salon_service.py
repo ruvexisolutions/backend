@@ -73,20 +73,29 @@ class SalonWhatsAppService:
         Checks customer opt-in status and 24-hour service window.
         Returns `(allowed, reason, within_24h_window)`.
         """
+        from app.services.ai_receptionist.customer_identity import normalize_phone_e164
+        salon = db.query(SalonModel).filter(SalonModel.id == tenant_id).first()
+        canon_input = normalize_phone_e164(recipient_phone, salon=salon)
         norm = whatsapp_base_client.normalize_phone(recipient_phone)
         if not norm:
             return False, "Invalid customer phone number", False
 
-        tail = norm[-10:]
         customers = (
             db.query(CustomerModel)
             .filter(CustomerModel.salon_id == tenant_id)
             .all()
         )
-        matched = next(
-            (c for c in customers if whatsapp_base_client.normalize_phone(c.phone).endswith(tail)),
-            None,
-        )
+        matched = None
+        if canon_input:
+            exact = [c for c in customers if normalize_phone_e164(c.phone, salon=salon) == canon_input]
+            if len(exact) == 1:
+                matched = exact[0]
+        if matched is None:
+            tail = norm[-10:]
+            matched = next(
+                (c for c in customers if whatsapp_base_client.normalize_phone(c.phone).endswith(tail)),
+                None,
+            )
         if not matched:
             return True, None, False
 
@@ -121,7 +130,7 @@ class SalonWhatsAppService:
                 "retryable": False,
             }
 
-        allowed, reason, _ = self.check_customer_consent(db, tenant_id, to_phone, is_marketing=is_marketing)
+        allowed, reason, within_24h = self.check_customer_consent(db, tenant_id, to_phone, is_marketing=is_marketing)
         if not allowed:
             return {
                 "success": False,
@@ -152,6 +161,18 @@ class SalonWhatsAppService:
                 )
                 if tpl_res.get("success") or tpl_res.get("error_code") != 132001:
                     return tpl_res
+
+        # Outside the 24-hour customer service window for a tracked customer, free-form text is not permitted by Meta
+        if not within_24h and to_phone:
+            from app.services.ai_receptionist.customer_identity import match_salon_customer_by_phone
+            salon_obj = db.query(SalonModel).filter(SalonModel.id == tenant_id).first()
+            matched_cust, _ = match_salon_customer_by_phone(db, salon_obj, to_phone) if salon_obj else (None, False)
+            if matched_cust is not None:
+                return {
+                    "success": False,
+                    "error": "24-hour customer service window expired; an approved WhatsApp template is required.",
+                    "retryable": False,
+                }
 
         res = await whatsapp_base_client.send_text(
             to_phone=to_phone,

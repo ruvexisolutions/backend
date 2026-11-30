@@ -66,6 +66,23 @@ def authorize_ai_feature(
     Returns the authorized branch_id (or None if salon-wide manager).
     """
     from app.api.v1.router import is_manager_or_admin, resolve_authorized_branch_id
+    from app.core.models import BranchModel
+
+    if getattr(user, "is_customer_actor", False):
+        if feature != AIFeature.RECEPTIONIST or getattr(user, "salon_id", None) != salon_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Customer-facing receptionist actor is restricted to its own salon receptionist feature.",
+            )
+        if requested_branch_id:
+            branch = (
+                db.query(BranchModel)
+                .filter(BranchModel.id == requested_branch_id, BranchModel.salon_id == salon_id)
+                .first()
+            )
+            if not branch:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Branch not found for salon.")
+        return requested_branch_id
 
     if feature in OWNER_ONLY_FEATURES and not is_manager_or_admin(user):
         raise HTTPException(

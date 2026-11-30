@@ -1314,3 +1314,151 @@ class AIAuditLogModel(Base):
         }
 
 
+# ============================================================================
+# S2-07 AI Receptionist Models (Settings, Conversations, Messages & Action Audits)
+# ============================================================================
+
+class AIReceptionistSettingsModel(Base):
+    """Per-salon configuration for customer-facing AI Receptionist (WhatsApp & Webchat)."""
+    __tablename__ = "ai_receptionist_settings"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"rcpset_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    webchat_enabled = Column(Boolean, nullable=False, default=True)
+    whatsapp_enabled = Column(Boolean, nullable=False, default=True)
+    handoff_enabled = Column(Boolean, nullable=False, default=True)
+    auto_create_customer = Column(Boolean, nullable=False, default=True)
+    welcome_message = Column(Text, nullable=False, default="Welcome! How can I help you with our services or booking an appointment today?")
+    booking_policies = Column(Text, nullable=False, default="Please arrive 10 minutes before your appointment. Cancellations or reschedules require salon confirmation.")
+    faq_json = Column(Text, nullable=False, default="[]")
+    handoff_notification_channel = Column(String(32), nullable=False, default="inbox")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "enabled": self.enabled,
+            "webchatEnabled": self.webchat_enabled,
+            "whatsappEnabled": self.whatsapp_enabled,
+            "handoffEnabled": self.handoff_enabled,
+            "autoCreateCustomer": self.auto_create_customer,
+            "welcomeMessage": self.welcome_message,
+            "bookingPolicies": self.booking_policies,
+            "faqJson": self.faq_json,
+            "handoffNotificationChannel": self.handoff_notification_channel,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class AIReceptionistConversationModel(Base):
+    """Durable tenant- and customer-scoped AI Receptionist conversation with booking & handoff state."""
+    __tablename__ = "ai_receptionist_conversations"
+    __table_args__ = (
+        Index("ix_rcp_conv_salon_updated", "salon_id", "updated_at"),
+        Index("ix_rcp_conv_salon_channel_ext", "salon_id", "channel", "external_user_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"rcp_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    channel = Column(String(24), nullable=False, index=True)  # 'whatsapp' or 'webchat'
+    channel_account_id = Column(String(128), nullable=False, default="")
+    external_user_id = Column(String(128), nullable=False, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    customer_name = Column(String(255), nullable=True)
+    identity_verified = Column(Boolean, nullable=False, default=False)
+    verified_method = Column(String(32), nullable=True)  # 'whatsapp_sender', 'webchat_otp'
+    verified_at = Column(DateTime, nullable=True)
+    verification_expires_at = Column(DateTime, nullable=True)
+    verified_phone = Column(String(32), nullable=True)
+    state = Column(String(48), nullable=False, default="COLLECTING_DETAILS")
+    booking_draft_json = Column(Text, nullable=False, default="{}")
+    control_mode = Column(String(16), nullable=False, default="ai")  # 'ai', 'human', 'closed'
+    handoff_reason = Column(String(255), nullable=True)
+    assigned_staff_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    handoff_at = Column(DateTime, nullable=True)
+    unread_count = Column(Integer, nullable=False, default=0)
+    last_message_preview = Column(String(255), nullable=False, default="")
+    last_message_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id,
+            "channel": self.channel,
+            "channelAccountId": self.channel_account_id,
+            "customerId": self.customer_id,
+            "customerName": self.customer_name or "Guest Visitor",
+            "identityVerified": self.identity_verified,
+            "state": self.state,
+            "controlMode": self.control_mode,
+            "handoffReason": self.handoff_reason,
+            "assignedStaffId": self.assigned_staff_id,
+            "handoffAt": self.handoff_at.isoformat() if self.handoff_at else None,
+            "unreadCount": self.unread_count,
+            "lastMessagePreview": self.last_message_preview,
+            "lastMessageAt": self.last_message_at.isoformat() if self.last_message_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class AIReceptionistMessageModel(Base):
+    """Durable message history for AI Receptionist conversations with channel idempotency."""
+    __tablename__ = "ai_receptionist_messages"
+    __table_args__ = (
+        Index("ix_rcp_msg_conv_created", "conversation_id", "created_at"),
+        UniqueConstraint("salon_id", "external_message_id", name="uq_rcp_msg_salon_ext"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"rmsg_{uuid.uuid4().hex[:14]}")
+    conversation_id = Column(String(64), ForeignKey("ai_receptionist_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender_type = Column(String(16), nullable=False)  # 'customer', 'ai', 'staff', 'system'
+    sender_id = Column(String(64), nullable=True)
+    content = Column(Text, nullable=False)
+    external_message_id = Column(String(160), nullable=True, index=True)
+    metadata_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "conversationId": self.conversation_id,
+            "salonId": self.salon_id,
+            "senderType": self.sender_type,
+            "senderId": self.sender_id,
+            "content": self.content,
+            "externalMessageId": self.external_message_id,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AIReceptionistActionAuditModel(Base):
+    """Idempotent audit trail for AI Receptionist appointment mutations & handoff transitions."""
+    __tablename__ = "ai_receptionist_action_audits"
+    __table_args__ = (
+        Index("ix_rcp_act_salon_created", "salon_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"ract_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(String(64), ForeignKey("ai_receptionist_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    action_type = Column(String(48), nullable=False)
+    idempotency_key = Column(String(160), nullable=False, unique=True)
+    actor_type = Column(String(16), nullable=False)  # 'customer' or 'staff'
+    actor_id = Column(String(64), nullable=True)
+    target_appointment_id = Column(String(64), nullable=True, index=True)
+    status = Column(String(24), nullable=False, default="succeeded")
+    details_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+
