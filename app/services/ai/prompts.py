@@ -106,6 +106,7 @@ class AIPromptRegistry:
         }
         from app.services.insights.schemas import BusinessInsightsAIOutput
         from app.services.appointment_intelligence.schemas import AppointmentIntelligenceAIOutput
+        from app.services.inventory_intelligence.schemas import InventoryIntelligenceAIOutput
 
         self._by_id: Dict[str, PromptDefinition] = {
             "business_insights.executive_summary": PromptDefinition(
@@ -249,6 +250,80 @@ class AIPromptRegistry:
                 supported_providers=("openai", "gemini"),
                 created_at="2026-11-30",
                 updated_at="2026-11-30",
+            ),
+            "inventory_intelligence.executive_summary": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.executive_summary",
+                version="1.0.0",
+                system_instructions=(
+                    f"{_BASE_SECURITY_PREAMBLE} "
+                    "Summarize verified inventory health, low-stock risks, and consumption trends. "
+                    "Never invent stock quantities, supplier names, cost prices, or lead times."
+                ),
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.stock_risk_analysis": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.stock_risk_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified out-of-stock and below-minimum stock risks.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.consumption_analysis": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.consumption_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified product consumption patterns without confusing adjustments with demand.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.depletion_forecast_explanation": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.depletion_forecast_explanation",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Interpret deterministic stock depletion projections and clearly note insufficient-data items.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.slow_moving_analysis": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.slow_moving_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified slow-moving products without misclassifying newly added items.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.reorder_recommendations": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.reorder_recommendations",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Suggest reorder reviews grounded in verified stock and consumption, noting missing lead-time assumptions.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            ),
+            "inventory_intelligence.overstock_analysis": PromptDefinition(
+                feature=AIFeature.INVENTORY_INTELLIGENCE,
+                prompt_id="inventory_intelligence.overstock_analysis",
+                version="1.0.0",
+                system_instructions=f"{_BASE_SECURITY_PREAMBLE} Explain verified overstock items conservatively without inferring expiry dates.",
+                output_schema=InventoryIntelligenceAIOutput,
+                supported_providers=("openai", "gemini"),
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
             ),
         }
 
