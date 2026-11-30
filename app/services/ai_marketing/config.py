@@ -1,0 +1,49 @@
+"""Configuration constants for S2-08 AI Automated Marketing Campaigns."""
+
+CAMPAIGN_CATEGORIES = {
+    "reengagement",
+    "birthday",
+    "new_service",
+    "loyal",
+    "seasonal",
+    "service_specific",
+    "custom",
+}
+
+CAMPAIGN_STATES = {
+    "DRAFT",
+    "AUDIENCE_READY",
+    "CONTENT_READY",
+    "PENDING_APPROVAL",
+    "APPROVED",
+    "SCHEDULED",
+    "QUEUED",
+    "SENDING",
+    "PAUSED",
+    "COMPLETED",
+    "CANCELLED",
+    "FAILED",
+    "PARTIALLY_COMPLETED",
+}
+
+DEFAULT_DAILY_CAP = 1
+DEFAULT_WEEKLY_CAP = 2
+DEFAULT_MONTHLY_CAP = 4
+DEFAULT_MIN_INTERVAL_DAYS = 3
+DEFAULT_QUIET_HOURS_START = 21
+DEFAULT_QUIET_HOURS_END = 9
+
+DEFAULT_ATTRIBUTION_WINDOW_DAYS = 14
+
+MARKETING_OPT_OUT_PHRASES = {
+    "STOP",
+    "UNSUBSCRIBE",
+    "OPTOUT",
+    "OPT OUT",
+    "CANCEL",
+    "CANCEL MARKETING",
+    "STOP MARKETING",
+}
+
+MAX_CUSTOMERS_PER_CAMPAIGN_BATCH = 500
+MAX_AI_TEXT_LENGTH = 1024

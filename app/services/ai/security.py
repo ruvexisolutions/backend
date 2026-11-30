@@ -14,6 +14,7 @@ OWNER_ONLY_FEATURES: Set[AIFeature] = {
     AIFeature.BUSINESS_INSIGHTS,
     AIFeature.CUSTOMER_INTELLIGENCE,
     AIFeature.INVENTORY_INTELLIGENCE,
+    AIFeature.MARKETING,
 }
 
 # Sensitive keys that must never leave the backend to external AI providers

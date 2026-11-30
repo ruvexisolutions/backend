@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.models import (
     SalonModel,
     CustomerModel,
+    MarketingCampaignRecipientModel,
     WhatsAppConnectionModel,
     WhatsAppMessageLogModel,
     WhatsAppMessageModel,
@@ -18,7 +19,7 @@ from .ruvexi_service import ruvexi_whatsapp_service
 
 
 STATUS_HIERARCHY = {"queued": 0, "pending": 0, "sent": 1, "delivered": 2, "read": 3, "failed": 4, "dead_letter": 5}
-OPT_OUT_KEYWORDS = {"STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT", "CANCEL"}
+OPT_OUT_KEYWORDS = {"STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT", "CANCEL", "CANCEL MARKETING", "STOP MARKETING"}
 
 
 class WhatsAppWebhookService:
@@ -173,6 +174,23 @@ class WhatsAppWebhookService:
                 if err_text:
                     log.failure_reason = err_text
 
+        # Update S2-08 MarketingCampaignRecipientModel if meta_message_id matches
+        mkt_rcp = (
+            db.query(MarketingCampaignRecipientModel)
+            .filter(MarketingCampaignRecipientModel.meta_message_id == meta_msg_id)
+            .first()
+        )
+        if mkt_rcp:
+            if STATUS_HIERARCHY.get(new_status, 0) >= STATUS_HIERARCHY.get(mkt_rcp.status, 0) or new_status == "failed":
+                mkt_rcp.status = new_status
+                mkt_rcp.updated_at = now
+                if new_status == "delivered":
+                    mkt_rcp.delivered_at = now
+                elif new_status == "read":
+                    mkt_rcp.read_at = now
+                if err_text:
+                    mkt_rcp.failure_reason = err_text
+
         # Also update legacy WhatsAppMessageModel for backward compatibility
         legacy_msg = (
             db.query(WhatsAppMessageModel)
@@ -214,6 +232,13 @@ class WhatsAppWebhookService:
                 if is_opt_out:
                     cust.whatsapp_marketing_opt_in = False
                     cust.whatsapp_opt_in = False
+                    from app.services.ai_marketing.consent import withdraw_marketing_consent
+                    withdraw_marketing_consent(
+                        db,
+                        salon_id=tenant_id,
+                        customer_id=cust.id,
+                        reason="whatsapp_opt_out_keyword",
+                    )
 
 
 whatsapp_webhook_service = WhatsAppWebhookService()

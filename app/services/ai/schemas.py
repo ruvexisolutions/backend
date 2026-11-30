@@ -12,6 +12,7 @@ class AIFeature(str, Enum):
     INVENTORY_INTELLIGENCE = "inventory_intelligence"
     ASSISTANT = "assistant"
     RECEPTIONIST = "receptionist"
+    MARKETING = "marketing"
 
 
 class AIErrorCode(str, Enum):

@@ -1461,4 +1461,208 @@ class AIReceptionistActionAuditModel(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
+# ============================================================================
+# S2-08 AI Automated Marketing Campaigns Models
+# ============================================================================
+
+class MarketingCampaignOfferModel(Base):
+    """Owner-approved salon offer/promotion entity. AI cannot create or activate offers."""
+    __tablename__ = "marketing_campaign_offers"
+    __table_args__ = (
+        Index("ix_mkt_offer_salon_active", "salon_id", "is_active"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"mktofr_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    name = Column(String(160), nullable=False)
+    offer_type = Column(String(32), nullable=False, default="percentage_discount")  # percentage_discount, flat_discount, bundle, seasonal_promo
+    discount_value = Column(Float, nullable=False, default=0.0)
+    applicable_service_ids_json = Column(Text, nullable=False, default="[]")
+    valid_from = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True)
+    usage_limit = Column(Integer, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    approved_by_user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id,
+            "name": self.name,
+            "offerType": self.offer_type,
+            "discountValue": self.discount_value,
+            "applicableServiceIds": json.loads(self.applicable_service_ids_json or "[]"),
+            "validFrom": self.valid_from.isoformat() if self.valid_from else None,
+            "validUntil": self.valid_until.isoformat() if self.valid_until else None,
+            "usageLimit": self.usage_limit,
+            "isActive": self.is_active,
+            "approvedByUserId": self.approved_by_user_id,
+            "approvedAt": self.approved_at.isoformat() if self.approved_at else None,
+        }
+
+
+class MarketingConsentRecordModel(Base):
+    """Authoritative per-customer, per-channel marketing consent & withdrawal record (no implicit consent)."""
+    __tablename__ = "marketing_consent_records"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "customer_id", "channel", "consent_category", name="uq_mkt_consent_cust_ch_cat"),
+        Index("ix_mkt_consent_salon_status", "salon_id", "consent_status"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"mktcns_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    channel = Column(String(24), nullable=False, default="whatsapp")
+    consent_category = Column(String(48), nullable=False, default="promotional")
+    consent_status = Column(String(24), nullable=False, default="withdrawn")  # granted, withdrawn
+    consent_source = Column(String(64), nullable=False, default="manual_entry")
+    consent_scope = Column(String(128), nullable=False, default="salon_marketing")
+    evidence_ref = Column(String(255), nullable=True)
+    consented_at = Column(DateTime, nullable=True)
+    withdrawn_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "customerId": self.customer_id,
+            "channel": self.channel,
+            "consentCategory": self.consent_category,
+            "consentStatus": self.consent_status,
+            "consentSource": self.consent_source,
+            "consentScope": self.consent_scope,
+            "evidenceRef": self.evidence_ref,
+            "consentedAt": self.consented_at.isoformat() if self.consented_at else None,
+            "withdrawnAt": self.withdrawn_at.isoformat() if self.withdrawn_at else None,
+        }
+
+
+class MarketingCampaignModel(Base):
+    """Tenant- and branch-scoped AI marketing campaign with approval hash binding and schedule controls."""
+    __tablename__ = "marketing_campaigns"
+    __table_args__ = (
+        Index("ix_mkt_camp_salon_status", "salon_id", "status"),
+        Index("ix_mkt_camp_sched_status", "status", "scheduled_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"cmp_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    created_by_user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    name = Column(String(200), nullable=False)
+    category = Column(String(48), nullable=False, default="reengagement")  # reengagement, birthday, new_service, loyal, seasonal, service_specific, custom
+    objective = Column(Text, nullable=False, default="")
+    channel = Column(String(24), nullable=False, default="whatsapp")
+    status = Column(String(32), nullable=False, default="DRAFT")  # DRAFT, AUDIENCE_READY, CONTENT_READY, PENDING_APPROVAL, APPROVED, SCHEDULED, QUEUED, SENDING, PAUSED, COMPLETED, CANCELLED, FAILED, PARTIALLY_COMPLETED
+    audience_filter_json = Column(Text, nullable=False, default="{}")
+    audience_summary_json = Column(Text, nullable=False, default="{}")
+    title = Column(String(200), nullable=False, default="")
+    message_body = Column(Text, nullable=False, default="")
+    cta_text = Column(String(120), nullable=False, default="")
+    language = Column(String(32), nullable=False, default="en_US")
+    template_id = Column(String(64), ForeignKey("whatsapp_templates.id", ondelete="SET NULL"), nullable=True)
+    template_params_json = Column(Text, nullable=False, default="[]")
+    offer_id = Column(String(64), ForeignKey("marketing_campaign_offers.id", ondelete="SET NULL"), nullable=True)
+    version = Column(Integer, nullable=False, default=1)
+    approval_hash = Column(String(128), nullable=True)
+    approved_by_user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    scheduled_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    quiet_hours_start = Column(Integer, nullable=False, default=21)  # 21:00 local
+    quiet_hours_end = Column(Integer, nullable=False, default=9)     # 09:00 local
+    daily_cap_per_customer = Column(Integer, nullable=False, default=1)
+    weekly_cap_per_customer = Column(Integer, nullable=False, default=2)
+    monthly_cap_per_customer = Column(Integer, nullable=False, default=4)
+    min_interval_days = Column(Integer, nullable=False, default=3)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id,
+            "createdByUserId": self.created_by_user_id,
+            "name": self.name,
+            "category": self.category,
+            "objective": self.objective,
+            "channel": self.channel,
+            "status": self.status,
+            "audienceFilter": json.loads(self.audience_filter_json or "{}"),
+            "audienceSummary": json.loads(self.audience_summary_json or "{}"),
+            "title": self.title,
+            "messageBody": self.message_body,
+            "ctaText": self.cta_text,
+            "language": self.language,
+            "templateId": self.template_id,
+            "templateParams": json.loads(self.template_params_json or "[]"),
+            "offerId": self.offer_id,
+            "version": self.version,
+            "approvalHash": self.approval_hash,
+            "approvedByUserId": self.approved_by_user_id,
+            "approvedAt": self.approved_at.isoformat() if self.approved_at else None,
+            "scheduledAt": self.scheduled_at.isoformat() if self.scheduled_at else None,
+            "startedAt": self.started_at.isoformat() if self.started_at else None,
+            "completedAt": self.completed_at.isoformat() if self.completed_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class MarketingCampaignRecipientModel(Base):
+    """Transactional outbox & per-recipient delivery/attribution record."""
+    __tablename__ = "marketing_campaign_recipients"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "customer_id", name="uq_mkt_rcp_camp_cust"),
+        Index("ix_mkt_rcp_salon_cust_sent", "salon_id", "customer_id", "sent_at"),
+        Index("ix_mkt_rcp_meta_msg", "meta_message_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"cmpr_{uuid.uuid4().hex[:14]}")
+    campaign_id = Column(String(64), ForeignKey("marketing_campaigns.id", ondelete="CASCADE"), nullable=False, index=True)
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    idempotency_key = Column(String(180), nullable=False, unique=True)
+    status = Column(String(32), nullable=False, default="pending")  # pending, queued, accepted, sent, delivered, read, failed, suppressed, cancelled_opt_out
+    suppression_reason = Column(String(128), nullable=True)
+    whatsapp_log_id = Column(String(64), ForeignKey("whatsapp_message_logs.id", ondelete="SET NULL"), nullable=True)
+    meta_message_id = Column(String(128), nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    sent_at = Column(DateTime, nullable=True)
+    delivered_at = Column(DateTime, nullable=True)
+    read_at = Column(DateTime, nullable=True)
+    conversion_invoice_id = Column(String(64), nullable=True)
+    attributed_revenue = Column(Float, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class MarketingCampaignEventModel(Base):
+    """Immutable audit log of campaign approvals, invalidations, opt-outs, and execution lifecycle."""
+    __tablename__ = "marketing_campaign_events"
+    __table_args__ = (
+        Index("ix_mkt_evt_salon_created", "salon_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"cmpe_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    campaign_id = Column(String(64), ForeignKey("marketing_campaigns.id", ondelete="CASCADE"), nullable=True, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    actor_user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    event_type = Column(String(64), nullable=False)
+    details_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+
 

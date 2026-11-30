@@ -54,9 +54,35 @@ class WhatsAppScheduler:
         try:
             retried = await self.process_retry_queue(db)
             scheduled = await self.dispatch_due_owner_reports(db)
-            return {"retried": retried, "scheduledReports": scheduled}
+            campaigns = await self.dispatch_due_marketing_campaigns(db)
+            return {"retried": retried, "scheduledReports": scheduled, "marketingCampaigns": campaigns}
         finally:
             db.close()
+
+    async def dispatch_due_marketing_campaigns(self, db: Session, limit: int = 10) -> int:
+        from app.core.models import MarketingCampaignModel
+        from app.services.ai_marketing.campaign_executor import execute_campaign
+
+        now = datetime.utcnow()
+        due = (
+            db.query(MarketingCampaignModel)
+            .filter(
+                MarketingCampaignModel.status == "SCHEDULED",
+                MarketingCampaignModel.scheduled_at != None,
+                MarketingCampaignModel.scheduled_at <= now,
+            )
+            .order_by(MarketingCampaignModel.scheduled_at.asc())
+            .limit(limit)
+            .all()
+        )
+        executed = 0
+        for camp in due:
+            try:
+                await execute_campaign(db, campaign=camp, actor_user_id=camp.approved_by_user_id)
+                executed += 1
+            except Exception:
+                continue
+        return executed
 
     async def process_retry_queue(self, db: Session, limit: int = 25) -> int:
         now = datetime.utcnow()

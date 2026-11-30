@@ -493,7 +493,7 @@ def test_s2_01_live_postgresql_migration_and_schema():
     fresh_cfg = _cfg(fresh_url)
     alembic_command.upgrade(fresh_cfg, "head")
     expected_heads = tuple(ScriptDirectory.from_config(fresh_cfg).get_heads())
-    assert expected_heads == ("0004_s2_07_ai_receptionist",)
+    assert expected_heads == ("0005_s2_08_ai_marketing_campaigns",)
 
     eng = create_engine(fresh_url)
     with eng.connect() as conn:
@@ -568,7 +568,7 @@ def test_s2_01_live_postgresql_migration_and_schema():
     alembic_command.upgrade(upg_cfg, "head")
     with eng2.connect() as conn:
         assert conn.execute(text("SELECT name FROM salons WHERE id = 'sln_0002'")).scalar() == "Pre-S201"
-        assert tuple(MigrationContext.configure(conn).get_current_heads()) == ("0004_s2_07_ai_receptionist",)
+        assert tuple(MigrationContext.configure(conn).get_current_heads()) == ("0005_s2_08_ai_marketing_campaigns",)
 
     # Safe downgrade to 0002 removes only S2-01 tables and preserves salons
     alembic_command.downgrade(upg_cfg, "0002_s1_01_to_s1_04_integrity")
