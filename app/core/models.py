@@ -174,6 +174,9 @@ class UserModel(Base):
     phone = Column(String(32), default="")
     password_hash = Column(String(256), default="")
     role = Column(String(32), default="SALON_MANAGER")
+    is_active = Column(Boolean, default=True, nullable=False)
+    token_version = Column(Integer, default=1, nullable=False)
+    sessions_revoked_at = Column(DateTime, nullable=True)
     avatar = Column(String(512), default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -198,6 +201,7 @@ class UserModel(Base):
             "email": self.email,
             "phone": self.phone,
             "role": normalized_role,
+            "isActive": bool(getattr(self, "is_active", True)),
             "avatar": self.avatar or (display_name[0].upper() if display_name else "R"),
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
@@ -213,6 +217,7 @@ class InvitationModel(Base):
     token = Column(String(128), unique=True, index=True, nullable=False)
     expires_at = Column(DateTime, nullable=False)
     is_accepted = Column(Boolean, default=False)
+    is_revoked = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     def to_dict(self):
@@ -222,9 +227,9 @@ class InvitationModel(Base):
             "branchId": self.branch_id,
             "email": self.email,
             "role": self.role,
-            "token": self.token,
             "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
             "isAccepted": self.is_accepted,
+            "isRevoked": bool(getattr(self, "is_revoked", False)),
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -551,6 +556,9 @@ class AppointmentModel(Base):
 
 class InvoiceModel(Base):
     __tablename__ = "invoices"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "idempotency_key", name="uq_invoices_salon_idempotency"),
+    )
 
     id = Column(String(64), primary_key=True, default=lambda: f"inv_{uuid.uuid4().hex[:12]}")
     salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False)
@@ -584,8 +592,11 @@ class InvoiceModel(Base):
     refunded_at = Column(DateTime, nullable=True)
     points_redeemed = Column(Integer, default=0)
     points_discount = Column(Float, default=0.0)
+    points_earned = Column(Integer, nullable=True)
+    points_reversed = Column(Integer, default=0)
     tip_amount = Column(Float, default=0.0)
     notes = Column(Text, default="")
+    idempotency_key = Column(String(128), nullable=True, index=True)
     date = Column(String(64), default="")
     created_at = Column(String(64), default=lambda: datetime.utcnow().isoformat())
 
@@ -638,6 +649,8 @@ class InvoiceModel(Base):
             "refundedAt": self.refunded_at.isoformat() if self.refunded_at else None,
             "pointsRedeemed": self.points_redeemed or 0,
             "pointsDiscount": self.points_discount or 0.0,
+            "pointsEarned": self.points_earned if self.points_earned is not None else 0,
+            "pointsReversed": self.points_reversed or 0,
             "tipAmount": self.tip_amount or 0.0,
             "notes": self.notes,
             "date": self.date,
@@ -852,6 +865,9 @@ class InventoryLedgerModel(Base):
 
 class PaymentModel(Base):
     __tablename__ = "payments"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "provider_ref_id", name="uq_payments_salon_ref"),
+    )
 
     id = Column(String(64), primary_key=True, default=lambda: f"pay_{uuid.uuid4().hex[:12]}")
     salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -904,6 +920,90 @@ class PaymentModel(Base):
             "auditMetadata": audit_data,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
             "confirmedAt": self.confirmed_at.isoformat() if self.confirmed_at else None,
+        }
+
+
+class WalletTransactionModel(Base):
+    __tablename__ = "wallet_transactions"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "idempotency_key", name="uq_wallet_txn_salon_idempotency"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"wtxn_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_id = Column(String(64), nullable=True, index=True)
+    txn_type = Column(String(32), nullable=False)  # 'topup', 'debit', 'refund_credit'
+    amount = Column(Float, nullable=False)
+    balance_before = Column(Float, nullable=False, default=0.0)
+    balance_after = Column(Float, nullable=False, default=0.0)
+    idempotency_key = Column(String(128), nullable=True, index=True)
+    performed_by_user_id = Column(String(64), nullable=True)
+    performed_by_name = Column(String(128), default="System")
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "customerId": self.customer_id,
+            "invoiceId": self.invoice_id,
+            "txnType": self.txn_type,
+            "amount": self.amount,
+            "balanceBefore": self.balance_before,
+            "balanceAfter": self.balance_after,
+            "idempotencyKey": self.idempotency_key,
+            "performedByUserId": self.performed_by_user_id,
+            "performedByName": self.performed_by_name,
+            "notes": self.notes,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class RefundModel(Base):
+    __tablename__ = "refunds"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "idempotency_key", name="uq_refunds_salon_idempotency"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"ref_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_id = Column(String(64), ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True)
+    amount = Column(Float, nullable=False)
+    reason = Column(Text, default="")
+    restock_inventory = Column(Boolean, default=True)
+    restocked_items_json = Column(Text, default="[]")
+    tender_breakdown_json = Column(Text, default="{}")
+    idempotency_key = Column(String(128), nullable=True, index=True)
+    performed_by_user_id = Column(String(64), nullable=True)
+    performed_by_name = Column(String(128), default="Salon Manager")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        restocked = []
+        tenders = {}
+        try:
+            restocked = json.loads(self.restocked_items_json) if self.restocked_items_json else []
+        except Exception:
+            restocked = []
+        try:
+            tenders = json.loads(self.tender_breakdown_json) if self.tender_breakdown_json else {}
+        except Exception:
+            tenders = {}
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "invoiceId": self.invoice_id,
+            "amount": self.amount,
+            "reason": self.reason,
+            "restockInventory": self.restock_inventory,
+            "restockedItems": restocked,
+            "tenderBreakdown": tenders,
+            "idempotencyKey": self.idempotency_key,
+            "performedByUserId": self.performed_by_user_id,
+            "performedByName": self.performed_by_name,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
 
 
@@ -1127,5 +1227,90 @@ class WhatsAppAuditLogModel(Base):
     action = Column(String(64), nullable=False)
     details = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+# ============================================================================
+# S2-01 AI Foundation Models (Usage, Cost, Quotas & Security Audit)
+# ============================================================================
+
+class AIUsageRecordModel(Base):
+    """Tenant-scoped AI usage, token accounting, and cost tracking record."""
+    __tablename__ = "ai_usage_records"
+    __table_args__ = (
+        Index("ix_ai_usage_tenant_created", "tenant_id", "created_at"),
+        Index("ix_ai_usage_tenant_user_created", "tenant_id", "user_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"aiu_{uuid.uuid4().hex[:12]}")
+    tenant_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    branch_id = Column(String(64), nullable=True, index=True)
+    feature = Column(String(64), nullable=False, index=True)
+    prompt_id = Column(String(64), nullable=False, default="")
+    prompt_version = Column(String(32), nullable=False, default="")
+    provider = Column(String(32), nullable=False, default="")
+    model = Column(String(128), nullable=False, default="")
+    input_tokens = Column(Integer, nullable=False, default=0)
+    output_tokens = Column(Integer, nullable=False, default=0)
+    estimated_cost = Column(Float, nullable=True)  # None when pricing is unknown
+    pricing_known = Column(Boolean, nullable=False, default=False)
+    duration_ms = Column(Integer, nullable=False, default=0)
+    success = Column(Boolean, nullable=False, default=False)
+    failure_category = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "tenantId": self.tenant_id,
+            "userId": self.user_id,
+            "branchId": self.branch_id,
+            "feature": self.feature,
+            "promptId": self.prompt_id,
+            "promptVersion": self.prompt_version,
+            "provider": self.provider,
+            "model": self.model,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "estimatedCost": self.estimated_cost,
+            "pricingKnown": self.pricing_known,
+            "durationMs": self.duration_ms,
+            "success": self.success,
+            "failureCategory": self.failure_category,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AIAuditLogModel(Base):
+    """Security audit log for AI events. Never stores raw prompts, responses, or secrets."""
+    __tablename__ = "ai_audit_logs"
+    __table_args__ = (
+        Index("ix_ai_audit_tenant_created", "tenant_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"aia_{uuid.uuid4().hex[:12]}")
+    tenant_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    feature = Column(String(64), nullable=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    provider = Column(String(32), nullable=True)
+    model = Column(String(128), nullable=True)
+    outcome = Column(String(32), nullable=False)
+    detail_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "tenantId": self.tenant_id,
+            "userId": self.user_id,
+            "feature": self.feature,
+            "eventType": self.event_type,
+            "provider": self.provider,
+            "model": self.model,
+            "outcome": self.outcome,
+            "detailCode": self.detail_code,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
 
 

@@ -17,3 +17,5 @@ psycopg2-binary>=2.9.9
 psycopg[binary]>=3.1.18
 pytest>=8.2.0
 pytest-asyncio>=0.23.6
+openai>=1.60.0
+google-genai>=1.0.0

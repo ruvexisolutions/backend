@@ -155,6 +155,20 @@ class RazorpayService:
 
         return hmac.compare_digest(generated_signature, signature)
 
+    def fetch_payment_and_order(self, order_id: str, payment_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Fetches authoritative payment and order records from Razorpay API.
+        Returns None if gateway client is unavailable or lookup fails (fail closed).
+        """
+        if not self.is_configured or not self.client:
+            return None
+        try:
+            payment = self.client.payment.fetch(payment_id)
+            order = self.client.order.fetch(order_id)
+            return {"payment": payment or {}, "order": order or {}}
+        except Exception:
+            return None
+
     def verify_webhook_signature(self, body_bytes: bytes, signature_header: str) -> bool:
         """
         Verifies Razorpay Webhook X-Razorpay-Signature with webhook secret.

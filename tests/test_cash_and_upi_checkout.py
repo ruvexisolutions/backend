@@ -1,6 +1,6 @@
 import pytest
 import urllib.parse
-from app.core.models import InvoiceModel, PaymentModel, CashRegisterShiftModel
+from app.core.models import InvoiceModel, PaymentModel, CashRegisterShiftModel, ServiceModel
 
 def test_cash_checkout_exact_and_change_calculation(client, seed_test_data):
     headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
@@ -59,7 +59,9 @@ def test_cash_checkout_exact_and_change_calculation(client, seed_test_data):
     assert payments[0]["verificationMethod"] == "manual_cash_counter"
 
 
-def test_cash_checkout_validation_insufficient_and_negative(client, seed_test_data):
+def test_cash_checkout_validation_insufficient_and_negative(client, db_session, seed_test_data):
+    db_session.add(ServiceModel(id="srv_blowdry_test", salon_id=seed_test_data["salon_a"].id, name="Blowdry", price=1000.0))
+    db_session.commit()
     headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
 
     # 1. Insufficient Cash should be rejected with HTTP 400
@@ -125,7 +127,9 @@ def test_upi_dynamic_qr_generation_and_intent(client, seed_test_data):
     assert data["verificationRequired"] is True
 
 
-def test_upi_pending_then_manual_confirmation(client, seed_test_data):
+def test_upi_pending_then_manual_confirmation(client, db_session, seed_test_data):
+    db_session.add(ServiceModel(id="srv_facial_upi_test", salon_id=seed_test_data["salon_a"].id, name="Aesthetic Facial", price=4000.0))
+    db_session.commit()
     headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
 
     # 1. Receptionist initiates checkout with status='pending'
@@ -260,7 +264,9 @@ def test_disabled_upi_behaviour(client, seed_test_data):
     assert cash_res.json()["status"] == "paid"
 
 
-def test_cross_tenant_payment_isolation(client, seed_test_data):
+def test_cross_tenant_payment_isolation(client, db_session, seed_test_data):
+    db_session.add(ServiceModel(id="srv_haircut_cross_test", salon_id=seed_test_data["salon_a"].id, name="Haircut", price=1000.0))
+    db_session.commit()
     headers_rec_a = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
     headers_mgr_b = {"Authorization": f"Bearer {seed_test_data['token_mgr_b']}"}
 

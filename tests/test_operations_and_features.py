@@ -88,7 +88,10 @@ def test_invoice_refund_and_inventory_restock(client, seed_test_data):
     assert refund_entry["changeQty"] == 2
 
 
-def test_loyalty_points_redemption_at_checkout(client, seed_test_data):
+def test_loyalty_points_redemption_at_checkout(client, db_session, seed_test_data):
+    from app.core.models import ServiceModel
+    db_session.add(ServiceModel(id="srv_facial", salon_id=seed_test_data["salon_a"].id, name="Hydra Facial", price=1000.0))
+    db_session.commit()
     headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
 
     # Create customer with 100 points

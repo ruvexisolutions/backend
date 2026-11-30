@@ -1,6 +1,23 @@
 import pytest
+from app.core.security import reset_rate_limits
 
-def test_manager_otp_full_flow(client, seed_test_data):
+
+@pytest.fixture(autouse=True)
+def _clear_rate_limits():
+    reset_rate_limits()
+    yield
+    reset_rate_limits()
+
+
+def test_manager_otp_full_flow(client, seed_test_data, monkeypatch):
+    import app.api.v1.router as router_mod
+    captured = {}
+
+    def fake_send_otp(to_email, user_name, otp_code):
+        captured["otp"] = otp_code
+        return {"sent": True, "id": "mock_otp_id", "error": None}
+
+    monkeypatch.setattr(router_mod, "send_otp_email", fake_send_otp)
     manager_phone = seed_test_data["mgr_a"].phone # "+919800011111"
 
     # 1. Request OTP
@@ -8,7 +25,7 @@ def test_manager_otp_full_flow(client, seed_test_data):
     assert req_resp.status_code == 200
     req_data = req_resp.json()
     assert req_data["success"] is True
-    dev_otp = req_data.get("dev_otp")
+    dev_otp = captured.get("otp")
     assert dev_otp is not None
     assert len(dev_otp) == 6
 
@@ -29,7 +46,22 @@ def test_manager_otp_full_flow(client, seed_test_data):
     assert replay_resp.status_code == 400
 
 
-def test_receptionist_invitation_flow(client, seed_test_data):
+def test_receptionist_invitation_flow(client, seed_test_data, monkeypatch):
+    import app.api.v1.router as router_mod
+    captured = {}
+
+    monkeypatch.setattr(
+        router_mod,
+        "send_staff_invitation_email",
+        lambda **kwargs: {"sent": True, "id": "mock_inv_id", "error": None},
+    )
+
+    def fake_send_otp(to_email, user_name, otp_code):
+        captured["otp"] = otp_code
+        return {"sent": True, "id": "mock_otp_id", "error": None}
+
+    monkeypatch.setattr(router_mod, "send_otp_email", fake_send_otp)
+
     headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
     invite_email = "new_receptionist@lumiere.com"
 
@@ -53,7 +85,15 @@ def test_receptionist_invitation_flow(client, seed_test_data):
     assert lookup_data["email"] == invite_email
     assert lookup_data["role"] == "SALON_RECEPTIONIST"
 
-    # 3. Receptionist accepts invitation
+    # 2b. Request mandatory OTP
+    otp_req = client.post(
+        "/api/v1/invitations/request-otp",
+        json={"token": token, "name": "Sunita Das", "email": invite_email},
+    )
+    assert otp_req.status_code == 200
+    otp_code = captured["otp"]
+
+    # 3. Receptionist accepts invitation with verified OTP
     accept_resp = client.post(
         "/api/v1/invitations/accept",
         json={
@@ -61,6 +101,7 @@ def test_receptionist_invitation_flow(client, seed_test_data):
             "name": "Sunita Das",
             "phone": "+919877711223",
             "password": "receptionpass123",
+            "otp": otp_code,
         },
     )
     assert accept_resp.status_code == 200
@@ -77,6 +118,7 @@ def test_receptionist_invitation_flow(client, seed_test_data):
             "name": "Sunita Das",
             "phone": "+919877711223",
             "password": "receptionpass123",
+            "otp": otp_code,
         },
     )
     assert replay_accept.status_code == 400

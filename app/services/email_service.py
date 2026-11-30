@@ -67,7 +67,7 @@ def send_email_via_resend(
     """
     api_key = (os.getenv("RESEND_API_KEY") or "").strip()
     if not api_key:
-        print(f"[Resend] RESEND_API_KEY not configured. Skipped email to {to_email} ({subject}).")
+        print(f"[Resend] RESEND_API_KEY not configured. Skipped email to {to_email}.")
         return {"sent": False, "error": "RESEND_API_KEY is not configured on the server."}
 
     from_email = (
