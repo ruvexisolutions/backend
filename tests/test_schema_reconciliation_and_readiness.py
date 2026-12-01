@@ -250,7 +250,7 @@ def test_live_postgresql_v3_all_scenarios():
         ))
         conn.execute(text(
             "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "invoice_number VARCHAR(64), idempotency_key VARCHAR(128), grand_total DOUBLE PRECISION DEFAULT 0.0)"
+            "customer_name VARCHAR(128) NOT NULL, invoice_number VARCHAR(64), idempotency_key VARCHAR(128), grand_total DOUBLE PRECISION DEFAULT 0.0)"
         ))
         # Partial unique index must NOT satisfy full UniqueConstraint uq_invoices_salon_idempotency
         conn.execute(text(
@@ -264,7 +264,7 @@ def test_live_postgresql_v3_all_scenarios():
         ))
         conn.execute(text("INSERT INTO salons (id, name, slug, subscription_status) VALUES ('sln_pg_1', 'PG Salon', 'pg-salon', 'active')"))
         conn.execute(text("INSERT INTO users (id, salon_id, name, email, role) VALUES ('usr_pg_1', 'sln_pg_1', 'PG Owner', 'pg@salon.test', 'owner')"))
-        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, idempotency_key, grand_total) VALUES ('inv_pg_1', 'sln_pg_1', 'PG-001', 'ik_1', 999.0)"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, customer_name, invoice_number, idempotency_key, grand_total) VALUES ('inv_pg_1', 'sln_pg_1', 'PG Customer', 'PG-001', 'ik_1', 999.0)"))
         conn.execute(text("INSERT INTO payments (id, salon_id, invoice_id, provider_ref_id, amount) VALUES ('pay_pg_1', 'sln_pg_1', 'inv_pg_1', 'pg_ref_1', 999.0)"))
 
     with patch("app.main.engine", eng):
