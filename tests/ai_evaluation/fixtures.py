@@ -96,11 +96,11 @@ def seed_stage2_ecosystem(db) -> Dict[str, Any]:
 
     svc_a1 = ServiceModel(
         id="svc_eval_spa", salon_id="sln_eval_a", name="Keratin Hair Spa",
-        category="Hair", duration_minutes=60, price=2000.0, is_active=True,
+        category="Hair", duration_minutes=60, price=2000.0, is_active=True, is_online_bookable=True,
     )
     svc_a2 = ServiceModel(
         id="svc_eval_cut", salon_id="sln_eval_a", name="Signature Haircut",
-        category="Hair", duration_minutes=45, price=800.0, is_active=True,
+        category="Hair", duration_minutes=45, price=800.0, is_active=True, is_online_bookable=True,
     )
     staff_a1 = StaffModel(
         id="stf_eval_a1", salon_id="sln_eval_a", branch_id="br_eval_a1",
