@@ -592,24 +592,24 @@ def run_full_chain_preflight(
                         f"{tname}: primary key mismatch (live={live_pk}, expected={pk_cols})"
                     )
                 elif pk_cols and rcount > 0:
-                q_pk = ", ".join(_quote_ident(c) for c in pk_cols)
-                null_cond = " OR ".join(f"{_quote_ident(c)} IS NULL" for c in pk_cols)
-                pk_nulls = int(
-                    conn.execute(text(f"SELECT COUNT(*) FROM {_quote_ident(tname)} WHERE {null_cond}")).scalar() or 0
-                )
-                if pk_nulls > 0:
-                    blockers.append(f"{tname}: {pk_nulls} row(s) have NULL in primary key column(s) {pk_cols}")
-                pk_dups = int(
-                    conn.execute(
-                        text(
-                            f"SELECT COUNT(*) FROM (SELECT {q_pk} FROM {_quote_ident(tname)} "
-                            f"GROUP BY {q_pk} HAVING COUNT(*) > 1) d"
-                        )
-                    ).scalar()
-                    or 0
-                )
-                if pk_dups > 0:
-                    blockers.append(f"{tname}: {pk_dups} duplicate primary key group(s) on {pk_cols}")
+                    q_pk = ", ".join(_quote_ident(c) for c in pk_cols)
+                    null_cond = " OR ".join(f"{_quote_ident(c)} IS NULL" for c in pk_cols)
+                    pk_nulls = int(
+                        conn.execute(text(f"SELECT COUNT(*) FROM {_quote_ident(tname)} WHERE {null_cond}")).scalar() or 0
+                    )
+                    if pk_nulls > 0:
+                        blockers.append(f"{tname}: {pk_nulls} row(s) have NULL in primary key column(s) {pk_cols}")
+                    pk_dups = int(
+                        conn.execute(
+                            text(
+                                f"SELECT COUNT(*) FROM (SELECT {q_pk} FROM {_quote_ident(tname)} "
+                                f"GROUP BY {q_pk} HAVING COUNT(*) > 1) d"
+                            )
+                        ).scalar()
+                        or 0
+                    )
+                    if pk_dups > 0:
+                        blockers.append(f"{tname}: {pk_dups} duplicate primary key group(s) on {pk_cols}")
 
             # C. Existing column NULLability violations (only for columns that exist in DB)
             for col_name in audit["nullability_mismatches"].get(tname, {}):
