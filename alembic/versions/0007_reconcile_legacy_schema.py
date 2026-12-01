@@ -312,10 +312,15 @@ def upgrade() -> None:
         for tname, cols in audit["default_mismatches"].items():
             table = Base.metadata.tables[tname]
             for cname in cols:
-                orm_def = _orm_expected_default(table.columns[cname])
+                col_obj = table.columns[cname]
+                orm_def = _orm_expected_default(col_obj)
                 if orm_def is not None:
-                    raw_arg = str(table.columns[cname].server_default.arg)
+                    raw_arg = str(col_obj.server_default.arg)
                     op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" SET DEFAULT {raw_arg}'))
+                else:
+                    scalar_sql = _explicit_orm_scalar_default(col_obj, dialect_name)
+                    if scalar_sql is not None:
+                        op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" SET DEFAULT {scalar_sql}'))
 
     # 2.5 Foreign keys (missing or mismatched ON DELETE)
     if is_pg:
