@@ -1,0 +1,73 @@
+name: PostgreSQL 17 Migration & Readiness Verification
+
+on:
+  push:
+    branches:
+      - fix/production-schema-reconciliation
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  postgres-17-verification:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ruvexi_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      TEST_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/ruvexi_ci_test
+      DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/ruvexi_ci_test
+      ENVIRONMENT: test
+      JWT_SECRET: ci-test-jwt-secret-at-least-32-bytes-long-001
+      STYLE_STUDIO_SESSION_SECRET: ci-test-style-studio-secret-at-least-32-bytes-002
+      STYLE_STUDIO_ENABLED: "false"
+      AI_ENABLED: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify PostgreSQL 17 readiness and Alembic head
+        run: |
+          python -c "import psycopg2, os; c=psycopg2.connect(os.environ['TEST_POSTGRES_URL'].replace('postgresql+psycopg2://','postgresql://')); cur=c.cursor(); cur.execute('SELECT version()'); print(cur.fetchone()[0]); c.close()"
+          alembic heads
+
+      - name: Run PostgreSQL 17 schema reconciliation and readiness suite (fail on any skip)
+        run: |
+          python -m pytest tests/test_schema_reconciliation_and_readiness.py -v --tb=short | tee pg_suite.log
+          if grep -q "SKIPPED" pg_suite.log; then
+            echo "ERROR: Unexpected skipped test in PostgreSQL 17 suite"
+            exit 1
+          fi
+
+      - name: Run targeted financial, Style Studio, security, and entitlement suites
+        run: |
+          python -m pytest \
+            tests/test_financial_integrity_s1_04.py \
+            tests/test_style_studio.py \
+            tests/test_jwt_security_s1_01.py \
+            tests/test_public_booking_entitlement_prr02b.py \
+            tests/test_core_saas_gate_prr02.py \
+            -v --tb=short

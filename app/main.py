@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 from app.core.database import engine, Base, SessionLocal
+from app.core.schema_audit import inspect_orm_vs_db
 from app.core.seed import seed_database
 from app.api.v1.router import router as api_v1_router
 from app.api.v1.whatsapp_router import whatsapp_router
@@ -471,108 +472,15 @@ def check_schema_compatibility() -> dict:
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        inspector = inspect(engine)
-        is_pg = engine.dialect.name == "postgresql"
-        existing_tables = set(inspector.get_table_names())
-        orm_tables = Base.metadata.sorted_tables
-
-        missing_tables: list[str] = []
-        missing_columns: dict[str, list[str]] = {}
-        type_mismatches: dict[str, dict[str, dict[str, str]]] = {}
-        nullability_mismatches: dict[str, dict[str, dict[str, bool]]] = {}
-        default_mismatches: dict[str, list[str]] = {}
-        missing_foreign_keys: dict[str, list[str]] = {}
-        missing_unique_constraints: dict[str, list[str]] = {}
-        missing_indexes: dict[str, list[str]] = {}
-        missing_check_constraints: dict[str, list[str]] = {}
-
-        for table in orm_tables:
-            tname = table.name
-            if tname not in existing_tables:
-                missing_tables.append(tname)
-                continue
-
-            live_cols = {c["name"]: c for c in inspector.get_columns(tname)}
-            for col in table.columns:
-                if col.name not in live_cols:
-                    missing_columns.setdefault(tname, []).append(col.name)
-                    continue
-                lc = live_cols[col.name]
-                orm_fam, orm_len = _norm_type_family(col.type)
-                live_fam, live_len = _norm_type_family(lc.get("type"))
-                if orm_fam != live_fam or (orm_fam == "string" and orm_len and live_len and live_len < orm_len):
-                    type_mismatches.setdefault(tname, {})[col.name] = {
-                        "orm": str(col.type),
-                        "live": str(lc.get("type")),
-                    }
-                if not (not is_pg and col.primary_key) and bool(col.nullable) != bool(lc.get("nullable")):
-                    nullability_mismatches.setdefault(tname, {})[col.name] = {
-                        "orm_nullable": bool(col.nullable),
-                        "live_nullable": bool(lc.get("nullable")),
-                    }
-                if is_pg and col.server_default is not None and lc.get("default") is None:
-                    default_mismatches.setdefault(tname, []).append(col.name)
-
-            live_fks = {
-                (tuple(fk.get("constrained_columns") or []), fk.get("referred_table"), tuple(fk.get("referred_columns") or []))
-                for fk in inspector.get_foreign_keys(tname)
-            }
-            for fk in table.foreign_keys:
-                sig = ((fk.parent.name,), fk.column.table.name, (fk.column.name,))
-                if sig not in live_fks:
-                    missing_foreign_keys.setdefault(tname, []).append(
-                        f"{fk.parent.name}->{fk.column.table.name}.{fk.column.name}"
-                    )
-
-            live_uq_colsets = {
-                tuple(sorted(uq.get("column_names") or [])) for uq in inspector.get_unique_constraints(tname)
-            } | {
-                tuple(sorted(ix.get("column_names") or [])) for ix in inspector.get_indexes(tname) if ix.get("unique")
-            }
-            for uq in table.constraints:
-                if uq.__class__.__name__ != "UniqueConstraint":
-                    continue
-                cols = sorted(c.name for c in uq.columns)
-                if tuple(cols) not in live_uq_colsets:
-                    missing_unique_constraints.setdefault(tname, []).append(uq.name or ",".join(cols))
-
-            live_idxs = {ix["name"] for ix in inspector.get_indexes(tname) if ix.get("name")}
-            for idx in table.indexes:
-                if idx.name and idx.name not in live_idxs:
-                    missing_indexes.setdefault(tname, []).append(idx.name)
-
-        if is_pg and "users" in existing_tables:
-            live_checks = {ck.get("name") for ck in inspector.get_check_constraints("users")}
-            if "users_role_check" not in live_checks:
-                missing_check_constraints["users"] = ["users_role_check"]
-
+        audit = inspect_orm_vs_db(engine, Base.metadata, expected_head=EXPECTED_ALEMBIC_HEAD)
+        existing_tables = set(inspect(engine).get_table_names())
         mig = check_migration_status()
         require_alembic = engine.dialect.name != "sqlite" or _is_production_env()
         migration_version_mismatch = (mig["status"] != "current") if require_alembic else False
-
         scheduler_missing = [t for t in _SCHEDULER_REQUIRED_TABLES if t not in existing_tables]
-        schema_ok = not (
-            missing_tables
-            or missing_columns
-            or type_mismatches
-            or nullability_mismatches
-            or missing_foreign_keys
-            or missing_unique_constraints
-            or missing_indexes
-            or missing_check_constraints
-        )
         return {
             "db_connected": True,
-            "schema_compatible": schema_ok,
-            "missing_tables": missing_tables,
-            "missing_columns": missing_columns,
-            "type_mismatches": type_mismatches,
-            "nullability_mismatches": nullability_mismatches,
-            "default_mismatches": default_mismatches,
-            "missing_foreign_keys": missing_foreign_keys,
-            "missing_unique_constraints": missing_unique_constraints,
-            "missing_indexes": missing_indexes,
-            "missing_check_constraints": missing_check_constraints,
+            **audit,
             "migration_version_mismatch": migration_version_mismatch,
             "scheduler_ready": len(scheduler_missing) == 0,
             "scheduler_missing_tables": scheduler_missing,
@@ -586,9 +494,12 @@ def check_schema_compatibility() -> dict:
             "type_mismatches": {},
             "nullability_mismatches": {},
             "default_mismatches": {},
+            "primary_key_mismatches": {},
             "missing_foreign_keys": {},
+            "foreign_key_mismatches": {},
             "missing_unique_constraints": {},
             "missing_indexes": {},
+            "index_mismatches": {},
             "missing_check_constraints": {},
             "migration_version_mismatch": True,
             "scheduler_ready": False,
@@ -621,6 +532,7 @@ async def lifespan(app: FastAPI):
 
     schema_status = check_schema_compatibility()
     app.state.schema_compatible = schema_status["schema_compatible"]
+    app.state.migration_version_mismatch = schema_status["migration_version_mismatch"]
     app.state.scheduler_ready = schema_status["scheduler_ready"]
 
     if schema_status["schema_compatible"]:
@@ -684,7 +596,10 @@ app.add_middleware(
 async def add_security_headers(request: Request, call_next):
     if (
         _is_production_env()
-        and getattr(app.state, "schema_compatible", True) is False
+        and (
+            getattr(app.state, "schema_compatible", True) is False
+            or getattr(app.state, "migration_version_mismatch", False) is True
+        )
         and request.url.path not in ("/health", "/health/ready", "/", "/docs", "/openapi.json")
     ):
         return JSONResponse(
@@ -741,9 +656,13 @@ async def health_check():
             "missing_columns": schema["missing_columns"],
             "type_mismatches": schema["type_mismatches"],
             "nullability_mismatches": schema["nullability_mismatches"],
+            "default_mismatches": schema["default_mismatches"],
+            "primary_key_mismatches": schema["primary_key_mismatches"],
             "missing_foreign_keys": schema["missing_foreign_keys"],
+            "foreign_key_mismatches": schema["foreign_key_mismatches"],
             "missing_unique_constraints": schema["missing_unique_constraints"],
             "missing_indexes": schema["missing_indexes"],
+            "index_mismatches": schema["index_mismatches"],
             "missing_check_constraints": schema["missing_check_constraints"],
             "migration_version_mismatch": schema["migration_version_mismatch"],
         },
@@ -774,9 +693,13 @@ async def readiness_check():
             "missing_columns": schema["missing_columns"],
             "type_mismatches": schema["type_mismatches"],
             "nullability_mismatches": schema["nullability_mismatches"],
+            "default_mismatches": schema["default_mismatches"],
+            "primary_key_mismatches": schema["primary_key_mismatches"],
             "missing_foreign_keys": schema["missing_foreign_keys"],
+            "foreign_key_mismatches": schema["foreign_key_mismatches"],
             "missing_unique_constraints": schema["missing_unique_constraints"],
             "missing_indexes": schema["missing_indexes"],
+            "index_mismatches": schema["index_mismatches"],
             "missing_check_constraints": schema["missing_check_constraints"],
             "migration_version_mismatch": schema["migration_version_mismatch"],
         },

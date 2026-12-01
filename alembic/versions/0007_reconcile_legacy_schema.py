@@ -1,11 +1,11 @@
-"""Reconcile legacy production schema with full ORM metadata (V2: types, nullability, defaults, FKs, uniques, indexes, checks).
+"""Reconcile legacy production schema with full ORM metadata (V3: preflight-before-DDL, strict semantics).
 
 Revision ID: 0007_reconcile_legacy_schema
 Revises: 0006_prr02b_trial_backfill
-Create Date: 2026-12-02 03:30:00
+Create Date: 2026-12-02 03:45:00
 """
 
-from typing import Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from alembic import op
 import sqlalchemy as sa
@@ -13,6 +13,12 @@ from sqlalchemy import inspect, text
 
 from app.core.database import Base
 import app.core.models  # noqa: F401
+from app.core.schema_audit import (
+    USERS_ROLE_CHECK_SQL,
+    _orm_expected_default,
+    inspect_orm_vs_db,
+    parse_type_semantics,
+)
 
 
 revision: str = "0007_reconcile_legacy_schema"
@@ -20,278 +26,319 @@ down_revision: Union[str, Sequence[str], None] = "0006_prr02b_trial_backfill"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-_USERS_ROLE_CHECK_SQL = (
-    "role IN ('SALON_MANAGER', 'SALON_RECEPTIONIST', 'owner', 'manager', 'receptionist', 'admin', 'MASTER_ADMIN')"
-)
 
-
-def _norm_type_family(type_obj_or_str) -> tuple[str, int | None]:
-    raw = str(type_obj_or_str).strip().lower()
-    if "bool" in raw:
-        return ("boolean", None)
-    if "int" in raw:
-        return ("integer", None)
-    if any(k in raw for k in ("float", "double", "real", "numeric", "decimal")):
-        return ("float", None)
-    if any(k in raw for k in ("datetime", "timestamp")):
-        return ("datetime", None)
-    if "text" in raw:
-        return ("text", None)
-    if "char" in raw or "string" in raw:
-        length = None
-        if "(" in raw and ")" in raw:
-            try:
-                length = int(raw.split("(", 1)[1].split(")", 1)[0].split(",")[0].strip())
-            except ValueError:
-                length = None
-        return ("string", length)
-    return (raw, None)
-
-
-def _safe_server_default(col: sa.Column, dialect_name: str):
+def _explicit_orm_scalar_default(col: sa.Column, dialect_name: str) -> Optional[Any]:
+    """Returns an explicit static ORM default only when semantically defined on the column."""
     if col.server_default is not None:
         return col.server_default
-    if col.nullable:
-        return None
-    col_type = col.type
-    if isinstance(col_type, sa.Boolean):
-        default_val = col.default.arg if (col.default is not None and isinstance(col.default.arg, bool)) else False
-        if dialect_name == "postgresql":
-            return sa.text("true" if default_val else "false")
-        return sa.text("1" if default_val else "0")
-    if isinstance(col_type, sa.Integer):
-        default_val = col.default.arg if (col.default is not None and isinstance(col.default.arg, int)) else 0
-        return sa.text(str(default_val))
-    if isinstance(col_type, sa.Float):
-        default_val = col.default.arg if (col.default is not None and isinstance(col.default.arg, (int, float))) else 0.0
-        return sa.text(str(default_val))
-    if isinstance(col_type, sa.DateTime):
-        return sa.text("CURRENT_TIMESTAMP")
-    if isinstance(col_type, (sa.String, sa.Text)):
-        default_val = col.default.arg if (col.default is not None and isinstance(col.default.arg, str)) else ""
-        escaped = default_val.replace("'", "''")
-        return sa.text(f"'{escaped}'")
+    if col.default is not None and not callable(col.default.arg):
+        val = col.default.arg
+        if isinstance(col.type, sa.Boolean) and isinstance(val, bool):
+            return sa.text("true" if val else "false") if dialect_name == "postgresql" else sa.text("1" if val else "0")
+        if isinstance(col.type, (sa.Integer, sa.Float)) and isinstance(val, (int, float)):
+            return sa.text(str(val))
+        if isinstance(col.type, (sa.String, sa.Text)) and isinstance(val, str):
+            escaped = val.replace("'", "''")
+            return sa.text(f"'{escaped}'")
     return None
 
 
-def _safe_column_copy(col: sa.Column, dialect_name: str) -> sa.Column:
-    server_default = _safe_server_default(col, dialect_name)
-    return sa.Column(
-        col.name,
-        col.type,
-        nullable=True if (not col.nullable and server_default is None) else col.nullable,
-        server_default=server_default,
-    )
-
-
-def upgrade() -> None:
-    is_offline = op.get_context().as_sql
-    bind = op.get_bind()
-    if is_offline:
-        return
-
+def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
+    """Phase 1 Preflight: inspects entire schema & data integrity before any DDL is executed."""
     dialect_name = bind.dialect.name
     is_pg = dialect_name == "postgresql"
     inspector = inspect(bind)
-    remediation_issues: list[str] = []
+    audit = inspect_orm_vs_db(bind, Base.metadata)
+    blockers: List[str] = []
 
-    # 1. Create any missing ORM tables without touching existing populated tables
+    row_counts: Dict[str, int] = {}
     for table in Base.metadata.sorted_tables:
-        if not inspector.has_table(table.name):
-            table.create(bind, checkfirst=True)
+        if inspector.has_table(table.name):
+            row_counts[table.name] = int(bind.execute(text(f'SELECT COUNT(*) FROM "{table.name}"')).scalar() or 0)
 
-    inspector = inspect(bind)
+    # 1. Missing non-nullable columns without explicit ORM scalar defaults
+    for tname, col_names in audit["missing_columns"].items():
+        table = Base.metadata.tables[tname]
+        rc = row_counts.get(tname, 0)
+        for cname in col_names:
+            col = table.columns[cname]
+            if not col.nullable and _explicit_orm_scalar_default(col, dialect_name) is None and rc > 0:
+                blockers.append(
+                    f"Unsafe missing NOT NULL column {tname}.{cname}: no explicit static ORM default and {rc} existing rows."
+                )
 
-    # 2. Reconcile columns: missing columns, compatible type widening, nullability, defaults
-    for table in Base.metadata.sorted_tables:
-        if not inspector.has_table(table.name):
-            continue
-        live_cols = {c["name"]: c for c in inspector.get_columns(table.name)}
-
-        # 2a. Add missing columns
-        missing_cols = [col for col in table.columns if col.name not in live_cols]
-        if missing_cols:
-            with op.batch_alter_table(table.name) as batch_op:
-                for col in missing_cols:
-                    batch_op.add_column(_safe_column_copy(col, dialect_name))
-            inspector = inspect(bind)
-            live_cols = {c["name"]: c for c in inspector.get_columns(table.name)}
-
-        # 2b. Check primary key integrity
-        pk_info = inspector.get_pk_constraint(table.name)
-        orm_pk_cols = [c.name for c in table.primary_key.columns]
-        if orm_pk_cols and not (pk_info and pk_info.get("constrained_columns")):
-            pk_col = orm_pk_cols[0]
-            null_pk = bind.execute(text(f'SELECT COUNT(*) FROM "{table.name}" WHERE "{pk_col}" IS NULL')).scalar() or 0
-            dup_pk = bind.execute(
-                text(f'SELECT COUNT(*) FROM (SELECT "{pk_col}" FROM "{table.name}" GROUP BY "{pk_col}" HAVING COUNT(*) > 1) s')
+    # 2. Primary key mismatches
+    for tname, pk_diff in audit["primary_key_mismatches"].items():
+        orm_pk = pk_diff["orm"]
+        live_pk = pk_diff["live"]
+        if live_pk:
+            blockers.append(f"Primary key mismatch on {tname}: live={live_pk}, expected={orm_pk}. Manual remediation required.")
+        elif orm_pk:
+            null_cond = " OR ".join(f'"{c}" IS NULL' for c in orm_pk)
+            grp = ", ".join(f'"{c}"' for c in orm_pk)
+            null_cnt = bind.execute(text(f'SELECT COUNT(*) FROM "{tname}" WHERE {null_cond}')).scalar() or 0
+            dup_cnt = bind.execute(
+                text(f'SELECT COUNT(*) FROM (SELECT {grp} FROM "{tname}" GROUP BY {grp} HAVING COUNT(*) > 1) p')
             ).scalar() or 0
-            if null_pk > 0 or dup_pk > 0:
-                remediation_issues.append(
-                    f"Primary key missing on {table.name}({pk_col}) and table has null={null_pk}, duplicates={dup_pk}."
-                )
-            elif is_pg:
-                op.create_primary_key(f"pk_{table.name}", table.name, orm_pk_cols)
+            if null_cnt > 0 or dup_cnt > 0:
+                blockers.append(f"Missing PK on {tname}({orm_pk}) has null={null_cnt}, duplicates={dup_cnt}.")
 
-        # 2c. Reconcile existing column types, nullability, and server defaults
-        for col in table.columns:
-            if col.name not in live_cols:
-                continue
-            lc = live_cols[col.name]
-            orm_fam, orm_len = _norm_type_family(col.type)
-            live_fam, live_len = _norm_type_family(lc.get("type"))
-
-            if orm_fam != live_fam or (orm_fam == "string" and orm_len and live_len and orm_len > live_len):
-                # Allow safe string widening or integer->float widening in PostgreSQL; otherwise check/fail loudly
-                safe_widen = (
-                    (orm_fam == "string" and live_fam == "string" and orm_len and live_len and orm_len > live_len)
-                    or (orm_fam == "text" and live_fam == "string")
-                    or (orm_fam == "float" and live_fam == "integer")
+    # 3. Type mismatches (only safe VARCHAR(N)->VARCHAR(M) widening on PG is automatic)
+    for tname, cols in audit["type_mismatches"].items():
+        table = Base.metadata.tables[tname]
+        for cname, tdiff in cols.items():
+            orm_fam, orm_len = parse_type_semantics(table.columns[cname].type, is_pg)
+            live_fam, live_len = parse_type_semantics(tdiff["live"], is_pg)
+            safe_varchar_widen = (
+                is_pg
+                and orm_fam == "varchar"
+                and live_fam == "varchar"
+                and orm_len is not None
+                and live_len is not None
+                and orm_len > live_len
+            )
+            if not safe_varchar_widen:
+                blockers.append(
+                    f"Incompatible column type on {tname}.{cname}: live={tdiff['live']}, orm={tdiff['orm']}. Manual review required."
                 )
-                if is_pg and safe_widen:
-                    target_sql = col.type.compile(dialect=bind.dialect)
-                    op.execute(text(f'ALTER TABLE "{table.name}" ALTER COLUMN "{col.name}" TYPE {target_sql}'))
-                elif orm_fam != live_fam:
-                    remediation_issues.append(
-                        f"Column type mismatch on {table.name}.{col.name}: live={lc.get('type')}, orm={col.type}. Manual cast/remediation required."
+
+    # 4. Nullability mismatches (disallow SET NOT NULL if NULL rows exist)
+    for tname, cols in audit["nullability_mismatches"].items():
+        for cname, ndiff in cols.items():
+            if not ndiff["orm_nullable"] and ndiff["live_nullable"]:
+                null_cnt = bind.execute(
+                    text(f'SELECT COUNT(*) FROM "{tname}" WHERE "{cname}" IS NULL')
+                ).scalar() or 0
+                if null_cnt > 0:
+                    blockers.append(
+                        f"Nullability mismatch on {tname}.{cname}: ORM requires NOT NULL, but {null_cnt} NULL rows exist."
                     )
 
-            # Nullability reconciliation
-            live_nullable = bool(lc.get("nullable"))
-            if bool(col.nullable) != live_nullable:
-                if col.nullable and not live_nullable:
-                    if is_pg:
-                        op.execute(text(f'ALTER TABLE "{table.name}" ALTER COLUMN "{col.name}" DROP NOT NULL'))
-                elif not col.nullable and live_nullable:
-                    null_cnt = bind.execute(
-                        text(f'SELECT COUNT(*) FROM "{table.name}" WHERE "{col.name}" IS NULL')
-                    ).scalar() or 0
-                    if null_cnt > 0:
-                        remediation_issues.append(
-                            f"Nullability mismatch on {table.name}.{col.name}: ORM requires NOT NULL, but {null_cnt} NULL rows exist."
-                        )
-                    elif is_pg:
-                        op.execute(text(f'ALTER TABLE "{table.name}" ALTER COLUMN "{col.name}" SET NOT NULL'))
-
-            # Missing server default
-            if is_pg and col.server_default is not None and lc.get("default") is None:
-                default_sql = str(col.server_default.arg) if hasattr(col.server_default, "arg") else None
-                if default_sql:
-                    op.execute(text(f'ALTER TABLE "{table.name}" ALTER COLUMN "{col.name}" SET DEFAULT {default_sql}'))
-
-    inspector = inspect(bind)
-
-    # 3. Reconcile foreign keys (verify zero orphans before adding)
+    # 5. Foreign keys (missing or mismatched ON DELETE): check orphans before any DDL
     for table in Base.metadata.sorted_tables:
-        if not inspector.has_table(table.name):
+        tname = table.name
+        if not inspector.has_table(tname):
             continue
-        live_fks = {
-            (tuple(fk.get("constrained_columns") or []), fk.get("referred_table"), tuple(fk.get("referred_columns") or []))
-            for fk in inspector.get_foreign_keys(table.name)
-        }
-        for fk in table.foreign_keys:
-            sig = ((fk.parent.name,), fk.column.table.name, (fk.column.name,))
-            if sig in live_fks:
+        missing_fks = set(audit["missing_foreign_keys"].get(tname, []))
+        mismatched_fks = {m["fk"] for m in audit["foreign_key_mismatches"].get(tname, [])}
+        if not missing_fks and not mismatched_fks:
+            continue
+        for fkc in table.foreign_key_constraints:
+            cols = [el.parent.name for el in fkc.elements]
+            ref_tbl = fkc.referred_table.name
+            ref_cols = [el.column.name for el in fkc.elements]
+            sig_str = f"{','.join(cols)}->{ref_tbl}.{','.join(ref_cols)}"
+            short_str = f"{','.join(cols)}->{ref_tbl}"
+            if sig_str not in missing_fks and short_str not in mismatched_fks:
                 continue
+            if not inspector.has_table(ref_tbl):
+                continue
+            not_null = " AND ".join(f'c."{c}" IS NOT NULL' for c in cols)
+            join_on = " AND ".join(f'c."{c}" = p."{rc}"' for c, rc in zip(cols, ref_cols))
+            parent_null = f'p."{ref_cols[0]}" IS NULL'
             orphans = bind.execute(
-                text(
-                    f'SELECT COUNT(*) FROM "{table.name}" c '
-                    f'LEFT JOIN "{fk.column.table.name}" p ON c."{fk.parent.name}" = p."{fk.column.name}" '
-                    f'WHERE c."{fk.parent.name}" IS NOT NULL AND p."{fk.column.name}" IS NULL'
-                )
+                text(f'SELECT COUNT(*) FROM "{tname}" c LEFT JOIN "{ref_tbl}" p ON {join_on} WHERE {not_null} AND {parent_null}')
             ).scalar() or 0
             if orphans > 0:
-                remediation_issues.append(
-                    f"Cannot add FK {table.name}.{fk.parent.name} -> {fk.column.table.name}.{fk.column.name}: {orphans} orphaned rows exist."
-                )
-            elif is_pg:
-                fk_name = fk.name or f"fk_{table.name}_{fk.parent.name}_{fk.column.table.name}"
-                op.create_foreign_key(
-                    fk_name,
-                    table.name,
-                    fk.column.table.name,
-                    [fk.parent.name],
-                    [fk.column.name],
-                    ondelete=fk.ondelete,
+                blockers.append(
+                    f"Orphaned foreign keys on {tname}({','.join(cols)}) -> {ref_tbl}({','.join(ref_cols)}): {orphans} rows."
                 )
 
-    inspector = inspect(bind)
-
-    # 4. Reconcile unique constraints and unique/non-unique indexes (verify zero duplicates first)
+    # 6. Unique constraints and unique indexes: check duplicates before DDL
     for table in Base.metadata.sorted_tables:
-        if not inspector.has_table(table.name):
+        tname = table.name
+        if not inspector.has_table(tname):
             continue
-        live_uqs = {uq["name"] for uq in inspector.get_unique_constraints(table.name) if uq.get("name")}
-        live_uq_colsets = {
-            tuple(sorted(uq.get("column_names") or [])) for uq in inspector.get_unique_constraints(table.name)
-        } | {
-            tuple(sorted(ix.get("column_names") or [])) for ix in inspector.get_indexes(table.name) if ix.get("unique")
-        }
-
+        missing_uqs = set(audit["missing_unique_constraints"].get(tname, []))
         for uq in table.constraints:
             if uq.__class__.__name__ != "UniqueConstraint":
                 continue
             cols = [c.name for c in uq.columns]
-            if (uq.name and uq.name in live_uqs) or tuple(sorted(cols)) in live_uq_colsets:
+            key_label = uq.name or ",".join(cols)
+            if key_label not in missing_uqs:
                 continue
             where_clause = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
             group_clause = ", ".join(f'"{c}"' for c in cols)
             dups = bind.execute(
                 text(
-                    f'SELECT COUNT(*) FROM (SELECT {group_clause} FROM "{table.name}" '
+                    f'SELECT COUNT(*) FROM (SELECT {group_clause} FROM "{tname}" '
                     f'WHERE {where_clause} GROUP BY {group_clause} HAVING COUNT(*) > 1) d'
                 )
             ).scalar() or 0
             if dups > 0:
-                remediation_issues.append(
-                    f"Cannot apply unique constraint {uq.name or cols} on {table.name}: {dups} duplicate groups found."
+                blockers.append(
+                    f"Cannot apply unique constraint {key_label} on {tname}: {dups} duplicate groups found."
                 )
-            else:
-                cname = uq.name or f"uq_{table.name}_{'_'.join(cols)}"
-                with op.batch_alter_table(table.name) as batch_op:
-                    batch_op.create_unique_constraint(cname, cols)
 
-        inspector = inspect(bind)
-        existing_idxs = {idx["name"] for idx in inspector.get_indexes(table.name)}
+        mismatched_idx_names = {m["name"] for m in audit["index_mismatches"].get(tname, [])}
+        missing_idx_names = set(audit["missing_indexes"].get(tname, []))
         for idx in table.indexes:
-            if not idx.name or idx.name in existing_idxs:
+            if not idx.name or (idx.name not in missing_idx_names and idx.name not in mismatched_idx_names):
                 continue
-            cols = [c.name for c in idx.columns]
             if idx.unique:
+                cols = [c.name for c in idx.columns]
                 where_clause = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
                 group_clause = ", ".join(f'"{c}"' for c in cols)
                 dups = bind.execute(
                     text(
-                        f'SELECT COUNT(*) FROM (SELECT {group_clause} FROM "{table.name}" '
+                        f'SELECT COUNT(*) FROM (SELECT {group_clause} FROM "{tname}" '
                         f'WHERE {where_clause} GROUP BY {group_clause} HAVING COUNT(*) > 1) d'
                     )
                 ).scalar() or 0
                 if dups > 0:
-                    remediation_issues.append(
-                        f"Cannot apply unique index {idx.name} on {table.name}: {dups} duplicate groups found."
+                    blockers.append(
+                        f"Cannot apply unique index {idx.name} on {tname}: {dups} duplicate groups found."
                     )
-                    continue
-            op.create_index(idx.name, table.name, cols, unique=bool(idx.unique))
 
-    # 5. Reconcile users_role_check constraint safely on PostgreSQL
-    if is_pg and inspector.has_table("users"):
-        live_checks = {ck.get("name") for ck in inspector.get_check_constraints("users")}
-        if "users_role_check" not in live_checks:
-            invalid_roles = bind.execute(
-                text(f'SELECT COUNT(*) FROM "users" WHERE "role" IS NOT NULL AND NOT ({_USERS_ROLE_CHECK_SQL})')
-            ).scalar() or 0
-            if invalid_roles > 0:
-                remediation_issues.append(
-                    f"Cannot add users_role_check: {invalid_roles} users have legacy roles outside allowed values."
-                )
-            else:
-                op.create_check_constraint("users_role_check", "users", _USERS_ROLE_CHECK_SQL)
+    # 7. Check constraints
+    if is_pg and "users" in audit["missing_check_constraints"]:
+        invalid_roles = bind.execute(
+            text(f'SELECT COUNT(*) FROM "users" WHERE "role" IS NOT NULL AND NOT ({USERS_ROLE_CHECK_SQL})')
+        ).scalar() or 0
+        if invalid_roles > 0:
+            blockers.append(
+                f"Cannot add users_role_check: {invalid_roles} users have roles outside allowed values."
+            )
 
-    if remediation_issues:
+    return audit, blockers
+
+
+def upgrade() -> None:
+    is_offline = op.get_context().as_sql
+    if is_offline:
         raise RuntimeError(
-            "Schema reconciliation halted; manual data remediation required (no records deleted):\n- "
-            + "\n- ".join(remediation_issues)
+            "0007_reconcile_legacy_schema requires live database introspection; "
+            "offline --sql generation is not supported without live schema inspection."
         )
+
+    bind = op.get_bind()
+    dialect_name = bind.dialect.name
+    is_pg = dialect_name == "postgresql"
+
+    # Phase 1: Preflight planning BEFORE any DDL
+    audit, blockers = _plan_reconciliation(bind)
+    if blockers:
+        raise RuntimeError(
+            "Schema reconciliation preflight halted before DDL; manual remediation required (no records modified):\n- "
+            + "\n- ".join(blockers)
+        )
+
+    inspector = inspect(bind)
+
+    # Phase 2: Execute safe, forward-only, idempotent DDL
+    # 2.1 Create missing ORM tables
+    for table in Base.metadata.sorted_tables:
+        if table.name in audit["missing_tables"] and not inspector.has_table(table.name):
+            table.create(bind, checkfirst=True)
+
+    inspector = inspect(bind)
+
+    # 2.2 Add missing columns using ONLY explicit ORM defaults
+    for tname, col_names in audit["missing_columns"].items():
+        table = Base.metadata.tables[tname]
+        live_cols = {c["name"] for c in inspector.get_columns(tname)}
+        to_add = [table.columns[c] for c in col_names if c not in live_cols]
+        if to_add:
+            with op.batch_alter_table(tname) as batch_op:
+                for col in to_add:
+                    sdef = _explicit_orm_scalar_default(col, dialect_name)
+                    batch_op.add_column(
+                        sa.Column(
+                            col.name,
+                            col.type,
+                            nullable=col.nullable,
+                            server_default=sdef,
+                        )
+                    )
+
+    # 2.3 Primary keys (missing only; wrong PKs were already blocked in preflight)
+    for tname, pk_diff in audit["primary_key_mismatches"].items():
+        if not pk_diff["live"] and pk_diff["orm"] and is_pg:
+            op.create_primary_key(f"pk_{tname}", tname, pk_diff["orm"])
+
+    # 2.4 Safe VARCHAR widening, nullability, and missing/incorrect server defaults (PostgreSQL)
+    if is_pg:
+        for tname, cols in audit["type_mismatches"].items():
+            table = Base.metadata.tables[tname]
+            for cname in cols:
+                target_sql = table.columns[cname].type.compile(dialect=bind.dialect)
+                op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" TYPE {target_sql}'))
+
+        for tname, cols in audit["nullability_mismatches"].items():
+            for cname, ndiff in cols.items():
+                if ndiff["orm_nullable"] and not ndiff["live_nullable"]:
+                    op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" DROP NOT NULL'))
+                elif not ndiff["orm_nullable"] and ndiff["live_nullable"]:
+                    op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" SET NOT NULL'))
+
+        for tname, cols in audit["default_mismatches"].items():
+            table = Base.metadata.tables[tname]
+            for cname in cols:
+                orm_def = _orm_expected_default(table.columns[cname])
+                if orm_def is not None:
+                    raw_arg = str(table.columns[cname].server_default.arg)
+                    op.execute(text(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" SET DEFAULT {raw_arg}'))
+
+    # 2.5 Foreign keys (missing or mismatched ON DELETE)
+    if is_pg:
+        inspector = inspect(bind)
+        for table in Base.metadata.sorted_tables:
+            tname = table.name
+            if not inspector.has_table(tname):
+                continue
+            live_fk_list = inspector.get_foreign_keys(tname)
+            live_fk_names_by_sig = {
+                (tuple(fk.get("constrained_columns") or []), fk.get("referred_table"), tuple(fk.get("referred_columns") or [])): fk.get("name")
+                for fk in live_fk_list
+            }
+            missing_fks = set(audit["missing_foreign_keys"].get(tname, []))
+            mismatched_fks = {m["fk"] for m in audit["foreign_key_mismatches"].get(tname, [])}
+            for fkc in table.foreign_key_constraints:
+                cols = [el.parent.name for el in fkc.elements]
+                ref_tbl = fkc.referred_table.name
+                ref_cols = [el.column.name for el in fkc.elements]
+                sig = (tuple(cols), ref_tbl, tuple(ref_cols))
+                sig_str = f"{','.join(cols)}->{ref_tbl}.{','.join(ref_cols)}"
+                short_str = f"{','.join(cols)}->{ref_tbl}"
+                if short_str in mismatched_fks and sig in live_fk_names_by_sig and live_fk_names_by_sig[sig]:
+                    op.drop_constraint(live_fk_names_by_sig[sig], tname, type_="foreignkey")
+                    fk_name = fkc.name or f"fk_{tname}_{'_'.join(cols)}_{ref_tbl}"
+                    op.create_foreign_key(fk_name, tname, ref_tbl, cols, ref_cols, ondelete=fkc.ondelete)
+                elif sig_str in missing_fks and sig not in live_fk_names_by_sig:
+                    fk_name = fkc.name or f"fk_{tname}_{'_'.join(cols)}_{ref_tbl}"
+                    op.create_foreign_key(fk_name, tname, ref_tbl, cols, ref_cols, ondelete=fkc.ondelete)
+
+    # 2.6 Unique constraints and indexes (recreate mismatched indexes, add missing ones)
+    for table in Base.metadata.sorted_tables:
+        tname = table.name
+        if not inspector.has_table(tname):
+            continue
+        missing_uqs = set(audit["missing_unique_constraints"].get(tname, []))
+        for uq in table.constraints:
+            if uq.__class__.__name__ != "UniqueConstraint":
+                continue
+            cols = [c.name for c in uq.columns]
+            key_label = uq.name or ",".join(cols)
+            if key_label in missing_uqs:
+                cname = uq.name or f"uq_{tname}_{'_'.join(cols)}"
+                with op.batch_alter_table(tname) as batch_op:
+                    batch_op.create_unique_constraint(cname, cols)
+
+        mismatched_idx_names = {m["name"] for m in audit["index_mismatches"].get(tname, [])}
+        missing_idx_names = set(audit["missing_indexes"].get(tname, []))
+        for idx in table.indexes:
+            if not idx.name:
+                continue
+            cols = [c.name for c in idx.columns]
+            if idx.name in mismatched_idx_names:
+                op.drop_index(idx.name, table_name=tname)
+                op.create_index(idx.name, tname, cols, unique=bool(idx.unique))
+            elif idx.name in missing_idx_names:
+                op.create_index(idx.name, tname, cols, unique=bool(idx.unique))
+
+    # 2.7 Check constraints
+    if is_pg and "users" in audit["missing_check_constraints"]:
+        op.create_check_constraint("users_role_check", "users", USERS_ROLE_CHECK_SQL)
 
 
 def downgrade() -> None:

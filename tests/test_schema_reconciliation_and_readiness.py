@@ -1,19 +1,22 @@
-"""Tests for production schema reconciliation migration (0007 V2) and startup/readiness hardening."""
+"""Tests for production schema reconciliation migration (0007 V3) and startup/readiness hardening."""
 
 import asyncio
 import os
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import create_engine, inspect, text
 
 from app.core.database import Base
 import app.core.models  # noqa: F401
+from app.core.schema_audit import inspect_orm_vs_db
 from app.main import EXPECTED_ALEMBIC_HEAD, app, check_schema_compatibility
 from app.services.whatsapp.scheduler import WhatsAppScheduler
 
@@ -28,12 +31,28 @@ def _alembic_cfg(db_url: str) -> Config:
     return cfg
 
 
+def _assert_isolated_test_postgres_url(pg_url: str) -> None:
+    parsed = urlparse(pg_url.replace("postgresql+psycopg2://", "postgresql://"))
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("localhost", "127.0.0.1", "postgres", "::1") or "supabase" in pg_url.lower() or "railway" in pg_url.lower():
+        raise RuntimeError(
+            f"Refusing to run destructive PostgreSQL migration tests against non-isolated host '{host}'."
+        )
+
+
 def test_expected_alembic_head_matches_script_directory():
     cfg = _alembic_cfg("sqlite:///:memory:")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert heads == [EXPECTED_ALEMBIC_HEAD]
     assert EXPECTED_ALEMBIC_HEAD == "0007_reconcile_legacy_schema"
+
+
+def test_offline_mode_raises_explicit_diagnostic(tmp_path):
+    db_file = tmp_path / "offline_check.db"
+    cfg = _alembic_cfg(f"sqlite:///{db_file}")
+    with pytest.raises(RuntimeError, match="requires live database introspection"):
+        command.upgrade(cfg, "0006_prr02b_trial_backfill:head", sql=True)
 
 
 def test_fresh_database_migration_and_full_orm_parity(tmp_path):
@@ -52,49 +71,31 @@ def test_fresh_database_migration_and_full_orm_parity(tmp_path):
         assert diag["missing_columns"] == {}
         assert diag["type_mismatches"] == {}
         assert diag["nullability_mismatches"] == {}
+        assert diag["default_mismatches"] == {}
+        assert diag["primary_key_mismatches"] == {}
         assert diag["missing_foreign_keys"] == {}
+        assert diag["foreign_key_mismatches"] == {}
         assert diag["missing_unique_constraints"] == {}
         assert diag["missing_indexes"] == {}
+        assert diag["index_mismatches"] == {}
     eng.dispose()
 
 
 def test_legacy_schema_reconciliation_preserves_data_and_is_idempotent(tmp_path):
     db_file = tmp_path / "legacy_prod_sim.db"
     db_url = f"sqlite:///{db_file}"
-    eng = create_engine(db_url, connect_args={"check_same_thread": False})
+    cfg = _alembic_cfg(db_url)
 
+    # Initialize pre-S1 baseline schema (0001) and drop alembic_version to simulate legacy DB
+    command.upgrade(cfg, "0001_baseline_schema")
+    eng = create_engine(db_url, connect_args={"check_same_thread": False})
     with eng.begin() as conn:
-        conn.execute(text(
-            "CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
-            "slug VARCHAR(128) NOT NULL, subscription_status VARCHAR(32) DEFAULT 'trial', "
-            "trial_started_at DATETIME, trial_ends_at DATETIME)"
-        ))
-        conn.execute(text(
-            "CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "name VARCHAR(255), email VARCHAR(255), password_hash VARCHAR(255), role VARCHAR(32))"
-        ))
-        conn.execute(text(
-            "CREATE TABLE invitations (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "email VARCHAR(255), role VARCHAR(32), token_hash VARCHAR(255))"
-        ))
-        conn.execute(text(
-            "CREATE TABLE customers (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "name VARCHAR(255), phone VARCHAR(32))"
-        ))
-        conn.execute(text(
-            "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "invoice_number VARCHAR(64), grand_total FLOAT DEFAULT 0.0)"
-        ))
-        conn.execute(text(
-            "CREATE TABLE payments (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "invoice_id VARCHAR(64), provider_ref_id VARCHAR(128), amount FLOAT DEFAULT 0.0)"
-        ))
+        conn.execute(text("DROP TABLE alembic_version"))
         conn.execute(text("INSERT INTO salons (id, name, slug, subscription_status) VALUES ('sln_leg_1', 'Legacy Salon', 'legacy-salon', 'active')"))
         conn.execute(text("INSERT INTO users (id, salon_id, name, email, role) VALUES ('usr_leg_1', 'sln_leg_1', 'Owner', 'owner@legacy.test', 'owner')"))
-        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, grand_total) VALUES ('inv_leg_1', 'sln_leg_1', 'INV-001', 500.0)"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, customer_name, grand_total) VALUES ('inv_leg_1', 'sln_leg_1', 'INV-001', 'Walk-in', 500.0)"))
         conn.execute(text("INSERT INTO payments (id, salon_id, invoice_id, provider_ref_id, amount) VALUES ('pay_leg_1', 'sln_leg_1', 'inv_leg_1', 'ref_1', 500.0)"))
 
-    cfg = _alembic_cfg(db_url)
     command.upgrade(cfg, "head")
     command.upgrade(cfg, "head")
 
@@ -182,8 +183,18 @@ def test_readiness_and_scheduler_report_degraded_and_recover_after_migration(tmp
         finally:
             s.close()
 
-    # After running alembic upgrade head, restarting app reports healthy & ready (200)
+    # Migration version mismatch alone must still fail closed in production
     command.upgrade(_alembic_cfg(db_url), "head")
+    with incompat_engine.begin() as conn:
+        conn.execute(text("UPDATE alembic_version SET version_num = '0006_prr02b_trial_backfill'"))
+    with patch("app.main.engine", incompat_engine), patch("app.core.database.engine", incompat_engine):
+        with TestClient(app) as c:
+            assert c.get("/health/ready").status_code == 503
+            assert c.get("/api/v1/public/salons").status_code == 503
+
+    # Restoring head recovers readiness (200)
+    with incompat_engine.begin() as conn:
+        conn.execute(text(f"UPDATE alembic_version SET version_num = '{EXPECTED_ALEMBIC_HEAD}'"))
     with patch("app.main.engine", incompat_engine), patch("app.core.database.engine", incompat_engine):
         with TestClient(app) as c:
             h_after = c.get("/health").json()
@@ -194,38 +205,39 @@ def test_readiness_and_scheduler_report_degraded_and_recover_after_migration(tmp
 
 @pytest.mark.skipif(
     not os.getenv("TEST_POSTGRES_URL"),
-    reason="TEST_POSTGRES_URL not set — skipping live PostgreSQL 12-scenario reconciliation suite",
+    reason="TEST_POSTGRES_URL not set — skipping live PostgreSQL V3 reconciliation suite",
 )
-def test_live_postgresql_12_scenarios():
-    """Exercises all 12 reconciliation scenarios against an isolated live PostgreSQL instance."""
+def test_live_postgresql_v3_all_scenarios():
+    """Exercises all V3 PostgreSQL scenarios against an isolated PostgreSQL 17 instance."""
     pg_url = os.environ["TEST_POSTGRES_URL"]
+    _assert_isolated_test_postgres_url(pg_url)
     eng = create_engine(pg_url)
+    cfg = _alembic_cfg(pg_url)
 
     def _reset_public():
         with eng.begin() as conn:
             conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
 
-    # Scenario 1 & 12: Fresh DB + repeated execution
+    # 1. Fresh DB + repeated execution + full ORM parity
     _reset_public()
-    cfg = _alembic_cfg(pg_url)
     command.upgrade(cfg, "head")
     command.upgrade(cfg, "head")
     with patch("app.main.engine", eng):
         diag = check_schema_compatibility()
-        assert diag["schema_compatible"] is True
+        assert diag["schema_compatible"] is True, f"Fresh PG parity failed: {diag}"
         assert diag["migration_version_mismatch"] is False
 
-    # Scenarios 2-7, 9-11: Legacy DB without Alembic, populated records, missing columns/tables/FKs/uniques,
-    # narrow VARCHAR(32) -> VARCHAR(128) widening, nullable->NOT NULL with 0 nulls, interrupted recovery
+    # 2. Legacy DB with wrong ON DELETE, partial unique index, wrong index columns,
+    # missing/incorrect server defaults, interrupted migration (0003 -> head), data preservation
     _reset_public()
     with eng.begin() as conn:
         conn.execute(text(
             "CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
-            "slug VARCHAR(32) NOT NULL, subscription_status VARCHAR(32) DEFAULT 'trial', "
+            "slug VARCHAR(32), subscription_status VARCHAR(32) DEFAULT 'active', "
             "trial_started_at TIMESTAMP, trial_ends_at TIMESTAMP)"
         ))
         conn.execute(text(
-            "CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL REFERENCES salons(id), "
             "name VARCHAR(255), email VARCHAR(255), password_hash VARCHAR(255), role VARCHAR(32))"
         ))
         conn.execute(text(
@@ -238,26 +250,39 @@ def test_live_postgresql_12_scenarios():
         ))
         conn.execute(text(
             "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "invoice_number VARCHAR(64), grand_total DOUBLE PRECISION DEFAULT 0.0)"
+            "invoice_number VARCHAR(64), idempotency_key VARCHAR(128), grand_total DOUBLE PRECISION DEFAULT 0.0)"
         ))
+        # Partial unique index must NOT satisfy full UniqueConstraint uq_invoices_salon_idempotency
+        conn.execute(text(
+            "CREATE UNIQUE INDEX uq_invoices_partial ON invoices (salon_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+        ))
+        # Existing index with expected name but WRONG columns
+        conn.execute(text("CREATE INDEX ix_invoices_idempotency_key ON invoices (salon_id)"))
         conn.execute(text(
             "CREATE TABLE payments (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
             "invoice_id VARCHAR(64), provider_ref_id VARCHAR(128), amount DOUBLE PRECISION DEFAULT 0.0)"
         ))
         conn.execute(text("INSERT INTO salons (id, name, slug, subscription_status) VALUES ('sln_pg_1', 'PG Salon', 'pg-salon', 'active')"))
         conn.execute(text("INSERT INTO users (id, salon_id, name, email, role) VALUES ('usr_pg_1', 'sln_pg_1', 'PG Owner', 'pg@salon.test', 'owner')"))
-        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, grand_total) VALUES ('inv_pg_1', 'sln_pg_1', 'PG-001', 999.0)"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, idempotency_key, grand_total) VALUES ('inv_pg_1', 'sln_pg_1', 'PG-001', 'ik_1', 999.0)"))
         conn.execute(text("INSERT INTO payments (id, salon_id, invoice_id, provider_ref_id, amount) VALUES ('pay_pg_1', 'sln_pg_1', 'inv_pg_1', 'pg_ref_1', 999.0)"))
 
-    # Interrupted migration simulation: upgrade to 0003 first, then resume to head
+    with patch("app.main.engine", eng):
+        pre_diag = check_schema_compatibility()
+        assert pre_diag["schema_compatible"] is False
+        assert "invoices" in pre_diag["missing_unique_constraints"]
+        assert "invoices" in pre_diag["index_mismatches"]
+        assert "users" in pre_diag["foreign_key_mismatches"]
+
+    # Interrupted migration simulation: 0003 then resume to head
     command.upgrade(cfg, "0003_s2_01_ai_foundation")
     command.upgrade(cfg, "head")
     command.upgrade(cfg, "head")
 
     with patch("app.main.engine", eng):
-        diag2 = check_schema_compatibility()
-        assert diag2["schema_compatible"] is True
-        assert diag2["migration_version_mismatch"] is False
+        post_diag = check_schema_compatibility()
+        assert post_diag["schema_compatible"] is True, f"Reconciled PG parity failed: {post_diag}"
+        assert post_diag["migration_version_mismatch"] is False
 
     with eng.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM salons")).scalar() == 1
@@ -266,15 +291,68 @@ def test_live_postgresql_12_scenarios():
         assert conn.execute(text("SELECT COUNT(*) FROM payments")).scalar() == 1
         assert conn.execute(text("SELECT grand_total FROM invoices WHERE id='inv_pg_1'")).scalar() == 999.0
 
-    # Scenario 8: Duplicate financial identifiers fail loudly without deleting data
+    # 3. Wrong PK, NUMERIC vs FLOAT, TIMESTAMP vs TIMESTAMPTZ, and unsafe NOT NULL default -> preflight blocks before DDL
     _reset_public()
     with eng.begin() as conn:
-        conn.execute(text("CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), slug VARCHAR(128))"))
-        conn.execute(text("CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, idempotency_key VARCHAR(128))"))
-        conn.execute(text("INSERT INTO salons (id, name, slug) VALUES ('sln_d', 'Dup', 'dup')"))
-        conn.execute(text("INSERT INTO invoices (id, salon_id, idempotency_key) VALUES ('i1', 'sln_d', 'k1'), ('i2', 'sln_d', 'k1')"))
-    with pytest.raises(RuntimeError, match="uq_invoices_salon_idempotency"):
+        conn.execute(text("CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, slug VARCHAR(128))"))
+        conn.execute(text("CREATE TABLE customers (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, name VARCHAR(255))"))
+        # Wrong PK (email instead of id) + NUMERIC instead of FLOAT + TIMESTAMPTZ instead of TIMESTAMP
+        conn.execute(text(
+            "CREATE TABLE invoices (id VARCHAR(64) NOT NULL, salon_id VARCHAR(64) NOT NULL, "
+            "invoice_number VARCHAR(64) PRIMARY KEY, grand_total NUMERIC(10,2), paid_at TIMESTAMPTZ)"
+        ))
+        conn.execute(text("INSERT INTO salons (id, name, slug) VALUES ('s1', 'S1', 's1')"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, grand_total) VALUES ('i1', 's1', 'INV-1', 100.50)"))
+
+    with patch("app.main.engine", eng):
+        bad_diag = check_schema_compatibility()
+        assert bad_diag["primary_key_mismatches"]["invoices"]["live"] == ["invoice_number"]
+        assert "grand_total" in bad_diag["type_mismatches"]["invoices"]
+        assert "paid_at" in bad_diag["type_mismatches"]["invoices"]
+
+    with pytest.raises(RuntimeError, match="preflight halted before DDL"):
         command.upgrade(cfg, "head")
     with eng.connect() as conn:
-        assert conn.execute(text("SELECT COUNT(*) FROM invoices")).scalar() == 2
+        assert conn.execute(text("SELECT COUNT(*) FROM invoices")).scalar() == 1
+
+    # 4. Composite PK & composite FK inspection parity
+    md = sa.MetaData()
+    sa.Table(
+        "parent_comp",
+        md,
+        sa.Column("tenant_id", sa.String(32), primary_key=True),
+        sa.Column("code", sa.String(32), primary_key=True),
+    )
+    sa.Table(
+        "child_comp",
+        md,
+        sa.Column("id", sa.String(32), primary_key=True),
+        sa.Column("tenant_id", sa.String(32), nullable=False),
+        sa.Column("code", sa.String(32), nullable=False),
+        sa.ForeignKeyConstraint(["tenant_id", "code"], ["parent_comp.tenant_id", "parent_comp.code"], ondelete="CASCADE"),
+    )
+    _reset_public()
+    md.create_all(eng)
+    comp_audit = inspect_orm_vs_db(eng, md)
+    assert comp_audit["schema_compatible"] is True, f"Composite PK/FK parity failed: {comp_audit}"
+
+    # 5. Missing/incorrect server_default detected and fixed by 0007
+    _reset_public()
+    command.upgrade(cfg, "head")
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE users ALTER COLUMN token_version SET DEFAULT 99"))
+    with patch("app.main.engine", eng):
+        def_diag = check_schema_compatibility()
+        assert "token_version" in def_diag["default_mismatches"].get("users", {})
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    with eng.begin() as conn:
+        # Re-run 0007 directly to verify default remediation
+        import importlib
+        mod_0007 = importlib.import_module("alembic.versions.0007_reconcile_legacy_schema")
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mod_0007.upgrade()
+    with patch("app.main.engine", eng):
+        assert check_schema_compatibility()["default_mismatches"] == {}
     eng.dispose()
