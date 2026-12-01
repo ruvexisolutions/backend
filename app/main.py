@@ -501,6 +501,7 @@ def check_schema_compatibility() -> dict:
             "missing_indexes": {},
             "index_mismatches": {},
             "missing_check_constraints": {},
+            "check_constraint_mismatches": {},
             "migration_version_mismatch": True,
             "scheduler_ready": False,
             "scheduler_missing_tables": list(_SCHEDULER_REQUIRED_TABLES),
@@ -664,6 +665,7 @@ async def health_check():
             "missing_indexes": schema["missing_indexes"],
             "index_mismatches": schema["index_mismatches"],
             "missing_check_constraints": schema["missing_check_constraints"],
+            "check_constraint_mismatches": schema.get("check_constraint_mismatches", {}),
             "migration_version_mismatch": schema["migration_version_mismatch"],
         },
         "scheduler": {
@@ -701,6 +703,7 @@ async def readiness_check():
             "missing_indexes": schema["missing_indexes"],
             "index_mismatches": schema["index_mismatches"],
             "missing_check_constraints": schema["missing_check_constraints"],
+            "check_constraint_mismatches": schema.get("check_constraint_mismatches", {}),
             "migration_version_mismatch": schema["migration_version_mismatch"],
         },
         "migration_status": mig,

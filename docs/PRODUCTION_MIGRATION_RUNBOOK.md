@@ -1,39 +1,88 @@
-# RUVEXI Production Database Migration & Recovery Runbook
+# RUVEXI Production Database Migration Runbook (V4)
 
-## 1. Purpose
-Reconciles a legacy Supabase PostgreSQL database (initialized prior to Alembic) with the current SQLAlchemy ORM schema up to `0007_reconcile_legacy_schema` without dropping tables, deleting records, or overwriting business data.
+> **Data-Preservation Policy:** Existing production business records must never be deleted, overwritten, or silently modified during schema reconciliation. `alembic stamp` is **not** a routine shortcut and must never be used to bypass `0001`–`0007` verification.
 
-## 2. Mandatory Pre-Migration Prerequisites
-1. **Verified Recoverable Backup:** Create and verify a fresh Supabase backup / Point-in-Time Recovery (PITR) restore point or `pg_dump --format=custom --no-owner` snapshot before running any DDL.
-2. **Supabase Pooler Host Verification:** Ensure the connection string uses the project's actual region (`ap-southeast-1`, e.g. `aws-0-ap-southeast-1.pooler.supabase.com:6543` or direct `db.<ref>.supabase.co:5432`) and valid production credentials. Do not use `ap-south-1` for `jpkxwdwjrgerdqxjxesw`.
-3. **Read-Only Data Integrity Checks:** Run aggregate read-only checks against the target database:
-   - Duplicate `(salon_id, idempotency_key)` in `invoices` (must be `0` before `uq_invoices_salon_idempotency` can be applied).
-   - Duplicate `(salon_id, provider_ref_id)` in `payments` (must be `0` before `uq_payments_salon_ref` can be applied).
-   - Orphaned foreign keys across `users`, `invitations`, `invoices`, `payments`, `customers`, `staff`, `services`.
-   - `salons` trial breakdown (`subscription_status = 'trial'` with `trial_ends_at IS NULL` and `trial_started_at IS NULL` will be marked `expired` by `0006_prr02b_trial_backfill`).
-4. **Deployment & 503 Readiness Window:** While production schema is incompatible, `/health/ready` and business routes in production mode return HTTP `503`. Schedule a brief maintenance window, run `alembic upgrade head` **before** or immediately with the backend rollout, and then restart/verify `/health/ready`.
-5. **Explicit Project-Owner Approval:** Obtain sign-off on the backup verification, data-integrity counts, and maintenance window.
+---
 
-## 3. Migration Execution Commands
-Run from the backend root against the target database (`ALEMBIC_DATABASE_URL` or `DATABASE_URL`):
+## Stage 1 — Read-Only Schema & Data Inspection
+
+Before running any migration on an existing Supabase/PostgreSQL database:
+
+1. Take a Supabase/PostgreSQL backup or point-in-time snapshot.
+2. Run a read-only inspection against `DATABASE_URL`:
+   ```bash
+   python -c "from app.core.database import Base, engine; from app.core.schema_audit import inspect_orm_vs_db; import json; print(json.dumps(inspect_orm_vs_db(engine, Base.metadata), indent=2, default=str))"
+   ```
+3. Review all reported categories:
+   - `missing_tables`, `missing_columns`
+   - `type_mismatches`, `nullability_mismatches`, `default_mismatches`
+   - `primary_key_mismatches`
+   - `missing_foreign_keys`, `foreign_key_mismatches`
+   - `missing_unique_constraints`, `missing_indexes`, `index_mismatches`
+   - `missing_check_constraints`, `check_constraint_mismatches` (inspected via PostgreSQL `pg_get_constraintdef()`)
+
+---
+
+## Stage 2 — Full-Chain Preflight (Read-Only Gate Before `0001`)
+
+`alembic/env.py` (`run_migrations_online()`) automatically executes `run_full_chain_preflight()` **before** opening a migration transaction or running `0001`–`0007`:
+
+- When `alembic_version` is absent (unversioned legacy database), preflight validates the full `0001`–`0007` chain without creating `alembic_version`, without executing DDL, and without modifying any rows.
+- Column existence is validated **before** running any duplicate, orphan, `IS NULL`, or check-constraint SQL, preventing `UndefinedColumn` crashes and collecting all independent blockers in one pass.
+- Manual dry-run preflight command:
+  ```bash
+  python -c "from alembic.runtime.migration import MigrationContext; from app.core.database import Base, engine; from app.core.schema_audit import run_full_chain_preflight; import json; conn = engine.connect(); rev = MigrationContext.configure(conn).get_current_revision(); print(json.dumps(run_full_chain_preflight(conn, Base.metadata, rev), indent=2, default=str))"
+  ```
+- If `ok` is `false`, `alembic upgrade head` halts with `PreflightBlockedError` before any DDL executes. Resolve all listed blockers in Stage 6 before retrying.
+
+---
+
+## Stage 3 — Revisions `0001`–`0006` Execution
+
+Once preflight passes (`ok: true`):
+
+- `0001_baseline_schema`: Creates missing baseline tables.
+- `0002_s1_01_to_s1_04_integrity`: Enforces `(salon_id, idempotency_key)` on `invoices` and `(salon_id, provider_ref_id)` on `payments`.
+- `0003_s2_01_ai_foundation`, `0004_s2_07_ai_receptionist`, `0005_s2_08_ai_marketing_campaigns`: Provisions AI foundation, receptionist, and marketing tables.
+- `0006_prr02b_trial_backfill`: Backfills trial dates/status on `salons` where null.
+
+---
+
+## Stage 4 — Revision `0007_reconcile_legacy_schema`
+
+`0007` reconciles remaining legacy schema drift against SQLAlchemy `Base.metadata`:
+
+- Safely adds missing nullable or explicitly defaulted columns.
+- Widens `VARCHAR(N)` -> `VARCHAR(M)` (`M > N`) where safe.
+- Reconciles missing/mismatched `server_default`s, foreign keys (`ON DELETE`), unique constraints, full vs partial unique indexes, and `users_role_check`.
+- **Safety guarantee:** Unknown or more-restrictive check constraints are **never** automatically dropped.
+
+Run the full chain:
 ```bash
-alembic current
-alembic heads
 alembic upgrade head
-alembic current
 ```
-Expected final state: `0007_reconcile_legacy_schema (head)`.
 
-## 4. Post-Migration Validation
-1. Verify `GET /health/ready` returns HTTP `200` with:
-   - `ready: true`
-   - `database.schema_compatible: true`
-   - `migration_status.status: "current"` (`current_revision: "0007_reconcile_legacy_schema"`)
-   - `scheduler.ready: true`
-2. Verify `GET /health` returns HTTP `200` with `status: "healthy"`.
-3. Confirm existing `salons`, `users`, `invitations`, `customers`, `invoices`, and `payments` row counts match pre-migration counts.
+---
 
-## 5. Recovery & Manual Remediation
-- **Duplicate financial keys:** If `0002` or `0007` raises `RuntimeError: Cannot apply uq_invoices_salon_idempotency` or `uq_payments_salon_ref`, no records are deleted. Inspect the duplicate group keys, manually reconcile/deduplicate with owner approval, and re-run `alembic upgrade head`.
-- **Interrupted migration:** `0001`–`0007` check table/column/index existence before altering objects, so `alembic upgrade head` can be safely re-run after resolving the underlying blocker.
-- **Rollback:** Restore from the verified pre-migration PostgreSQL backup/snapshot if schema rollback is required.
+## Stage 5 — Readiness & Health Verification
+
+1. Verify Alembic head:
+   ```bash
+   alembic current
+   alembic heads
+   ```
+2. Verify `/health` and `/health/ready`:
+   - `/health/ready` returns **HTTP 200** only when `db_connected`, `schema_compatible`, and `not migration_version_mismatch` are all `true`.
+   - Any missing table/column, type/default/PK/FK/index/check-constraint mismatch, or Alembic version mismatch keeps `/health/ready` at **HTTP 503** (fail-closed for production business routes).
+
+---
+
+## Stage 6 — Recovery & Manual Remediation
+
+If preflight halts (`PreflightBlockedError`), remediate the specific blocker without deleting valid business records:
+
+- **Duplicate financial keys (`invoices` / `payments`):** Inspect duplicate `(salon_id, idempotency_key)` or `(salon_id, provider_ref_id)` rows and archive/deduplicate manually.
+- **Orphaned foreign keys:** Re-link orphaned child rows to valid parent IDs or quarantine them before retrying.
+- **Missing `NOT NULL` column on populated table without safe default:** Add the column as nullable or backfill explicit values via a controlled SQL script, then re-run preflight.
+- **Check-constraint mismatch or unknown/conflicting check constraint:** Inspect `pg_get_constraintdef()` on the affected table and reconcile conflicting constraints/rows manually.
+- **Never use `alembic stamp` as a routine shortcut:** Stamping skips schema verification and hides drift from `/health/ready` until runtime failures occur.

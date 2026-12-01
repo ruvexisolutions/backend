@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from alembic import context
+from alembic.runtime.migration import MigrationContext
 from sqlalchemy import engine_from_config, pool
 
 # Ensure backend/ is on sys.path
@@ -14,6 +15,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.database import Base, DATABASE_URL  # noqa: E402
+from app.core.schema_audit import PreflightBlockedError, run_full_chain_preflight  # noqa: E402
 import app.core.models  # noqa: E402, F401 — register all ORM models
 
 config = context.config
@@ -55,6 +57,23 @@ def run_migrations_online() -> None:
     )
     with connectable.connect() as connection:
         is_sqlite = connection.dialect.name == "sqlite"
+        cmd_opts = getattr(config, "cmd_opts", None)
+        cmd_tuple = getattr(cmd_opts, "cmd", None) if cmd_opts is not None else None
+        cmd_name = ""
+        if isinstance(cmd_tuple, (tuple, list)) and cmd_tuple:
+            cmd_name = getattr(cmd_tuple[0], "__name__", str(cmd_tuple[0]))
+        elif isinstance(cmd_tuple, str):
+            cmd_name = cmd_tuple
+
+        if cmd_name != "downgrade" and os.getenv("SKIP_MIGRATION_PREFLIGHT", "").strip().lower() != "true":
+            mig_ctx = MigrationContext.configure(connection)
+            current_rev = mig_ctx.get_current_revision()
+            report = run_full_chain_preflight(connection, target_metadata, current_rev)
+            if connection.in_transaction():
+                connection.rollback()
+            if not report["ok"]:
+                raise PreflightBlockedError(report)
+
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

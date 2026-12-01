@@ -356,3 +356,172 @@ def test_live_postgresql_v3_all_scenarios():
     with patch("app.main.engine", eng):
         assert check_schema_compatibility()["default_mismatches"] == {}
     eng.dispose()
+
+
+
+def test_v4_dependency_preflight_missing_columns_and_collect_all_blockers(tmp_path):
+    """V4: Missing referenced columns produce precise blockers without SQL column errors and collect all blockers."""
+    from app.core.database import Base
+    from app.core.schema_audit import PreflightBlockedError, run_full_chain_preflight
+
+    db_file = tmp_path / "v4_missing_cols.db"
+    db_url = f"sqlite:///{db_file}"
+    eng = create_engine(db_url)
+    cfg = _alembic_cfg(db_url)
+
+    # Populated legacy tables missing:
+    # - salons.id (missing PK + missing FK parent column)
+    # - users.salon_id (missing FK child column)
+    # - invitations.token (missing unique index column + NOT NULL without default)
+    # - invoices.idempotency_key (missing composite unique column)
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE salons (legacy_pk VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL)"))
+        conn.execute(text("CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), email VARCHAR(255), password_hash VARCHAR(255), role VARCHAR(32))"))
+        conn.execute(text("CREATE TABLE invitations (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64), email VARCHAR(255), role VARCHAR(32))"))
+        conn.execute(text("CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, invoice_number VARCHAR(64))"))
+        conn.execute(text("INSERT INTO salons (legacy_pk, name) VALUES ('s1', 'Salon One')"))
+        conn.execute(text("INSERT INTO users (id, name, email, role) VALUES ('u1', 'User One', 'u1@test.com', 'owner')"))
+        conn.execute(text("INSERT INTO invitations (id, salon_id, email, role) VALUES ('inv1', 's1', 'i@test.com', 'staff')"))
+        conn.execute(text("INSERT INTO invoices (id, invoice_number) VALUES ('in1', 'INV-1')"))
+
+    report = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+    assert report["ok"] is False
+    joined = "\n".join(report["blockers"])
+    assert "invitations.token" in joined
+    assert "invoices.salon_id" in joined
+    assert "users.salon_id" in joined
+    assert "salons" in joined and "id" in joined
+
+    # Full-chain preflight in alembic/env.py must block before 0001 and must NOT create alembic_version
+    with pytest.raises(PreflightBlockedError):
+        command.upgrade(cfg, "head")
+    assert "alembic_version" not in sa.inspect(eng).get_table_names()
+    eng.dispose()
+
+
+def test_v4_full_chain_preflight_blocks_financial_duplicates_before_0001(tmp_path):
+    """V4: Unversioned DB with duplicate financial keys is blocked before 0001 with zero DDL/alembic_version."""
+    from app.core.schema_audit import PreflightBlockedError
+
+    db_file = tmp_path / "v4_fin_dup.db"
+    db_url = f"sqlite:///{db_file}"
+    eng = create_engine(db_url)
+    cfg = _alembic_cfg(db_url)
+
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL)"))
+        conn.execute(text(
+            "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "invoice_number VARCHAR(64), idempotency_key VARCHAR(128))"
+        ))
+        conn.execute(text("INSERT INTO salons (id, name) VALUES ('s1', 'Salon 1')"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, idempotency_key) VALUES ('i1', 's1', 'N1', 'dup-key')"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, invoice_number, idempotency_key) VALUES ('i2', 's1', 'N2', 'dup-key')"))
+
+    with pytest.raises(PreflightBlockedError, match="idempotency_key"):
+        command.upgrade(cfg, "head")
+    assert "alembic_version" not in sa.inspect(eng).get_table_names()
+    eng.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv("TEST_POSTGRES_URL"),
+    reason="TEST_POSTGRES_URL not set — skipping live PostgreSQL V4 reconciliation suite",
+)
+def test_live_postgresql_v4_all_scenarios():
+    """Exercises all V4 PostgreSQL 17 scenarios: missing-col preflight, check-constraint pg_get_constraintdef, full-chain preflight."""
+    from app.core.database import Base
+    from app.core.schema_audit import PreflightBlockedError, inspect_orm_vs_db, run_full_chain_preflight
+
+    pg_url = os.environ["TEST_POSTGRES_URL"]
+    _assert_isolated_test_postgres_url(pg_url)
+    eng = create_engine(pg_url)
+    cfg = _alembic_cfg(pg_url)
+
+    def _reset_public():
+        with eng.begin() as conn:
+            conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
+
+    # 1. Missing columns on populated tables (including invitations.token, users.role, FK child/parent, PK, composite unique)
+    _reset_public()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE salons (legacy_id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL)"))
+        conn.execute(text("CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), email VARCHAR(255), password_hash VARCHAR(255))"))
+        conn.execute(text("CREATE TABLE invitations (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64), email VARCHAR(255), role VARCHAR(32))"))
+        conn.execute(text("CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, invoice_number VARCHAR(64))"))
+        conn.execute(text("INSERT INTO salons (legacy_id, name) VALUES ('s1', 'S1')"))
+        conn.execute(text("INSERT INTO users (id, name, email) VALUES ('u1', 'U1', 'u1@test.com')"))
+        conn.execute(text("INSERT INTO invitations (id, salon_id, email, role) VALUES ('inv1', 's1', 'i@test.com', 'staff')"))
+        conn.execute(text("INSERT INTO invoices (id, invoice_number) VALUES ('in1', 'INV-1')"))
+
+    # Must NOT raise psycopg2.errors.UndefinedColumn; must collect all independent blockers
+    report = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+    assert report["ok"] is False
+    joined = "\n".join(report["blockers"])
+    warnings_joined = "\n".join(report["warnings"])
+    assert "invitations.token" in joined
+    assert "invoices.salon_id" in joined
+    assert "users.salon_id" in joined
+    assert "salons" in joined and "id" in joined
+    assert "users_role_check" in warnings_joined or "users" in joined
+
+    with pytest.raises(PreflightBlockedError):
+        command.upgrade(cfg, "head")
+    assert "alembic_version" not in sa.inspect(eng).get_table_names()
+
+    # 2. Check-constraint inspection via pg_get_constraintdef()
+    _reset_public()
+    command.upgrade(cfg, "head")
+    with patch("app.main.engine", eng):
+        ok_diag = check_schema_compatibility()
+        assert ok_diag["schema_compatible"] is True
+        assert ok_diag["missing_check_constraints"] == {}
+        assert ok_diag["check_constraint_mismatches"] == {}
+
+    # 2a. Missing check constraint -> detected & /health/ready returns 503
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE users DROP CONSTRAINT users_role_check"))
+    with patch("app.main.engine", eng):
+        miss_diag = check_schema_compatibility()
+        assert "users_role_check" in miss_diag["missing_check_constraints"].get("users", [])
+        assert miss_diag["schema_compatible"] is False
+        with TestClient(app) as c:
+            assert c.get("/health/ready").status_code == 503
+
+    # 2b. Incorrect definition on users_role_check -> detected, 503, and NEVER auto-dropped
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner'))"))
+    with patch("app.main.engine", eng):
+        bad_ck = check_schema_compatibility()
+        assert "users" in bad_ck["check_constraint_mismatches"]
+        assert bad_ck["check_constraint_mismatches"]["users"][0]["reason"] == "definition_mismatch"
+        assert bad_ck["schema_compatible"] is False
+        with TestClient(app) as c:
+            assert c.get("/health/ready").status_code == 503
+
+    preflight_bad_ck = run_full_chain_preflight(eng, Base.metadata, current_rev="0006_prr02b_trial_backfill")
+    assert preflight_bad_ck["ok"] is False
+    assert any("never auto-drop" in b for b in preflight_bad_ck["blockers"])
+
+    # 2c. Conflicting/unknown check constraint on users.role -> detected & NEVER auto-dropped
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE users DROP CONSTRAINT users_role_check"))
+        conn.execute(text("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('SALON_MANAGER', 'SALON_RECEPTIONIST', 'owner', 'manager', 'receptionist', 'admin', 'MASTER_ADMIN'))"))
+        conn.execute(text("ALTER TABLE users ADD CONSTRAINT users_role_custom_check CHECK (role IN ('owner', 'admin'))"))
+    with patch("app.main.engine", eng):
+        conf_ck = check_schema_compatibility()
+        assert "users" in conf_ck["check_constraint_mismatches"]
+        assert any(m["reason"] == "conflicting_or_unknown_check_constraint" for m in conf_ck["check_constraint_mismatches"]["users"])
+        assert conf_ck["schema_compatible"] is False
+
+    # 2d. Existing rows rejected by expected check constraint -> blocked before DDL
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE users DROP CONSTRAINT users_role_custom_check"))
+        conn.execute(text("ALTER TABLE users DROP CONSTRAINT users_role_check"))
+        conn.execute(text("INSERT INTO salons (id, name, slug) VALUES ('s_ck', 'Check Salon', 'check-salon')"))
+        conn.execute(text("INSERT INTO users (id, salon_id, name, email, role) VALUES ('u_bad_role', 's_ck', 'Bad', 'bad@test.com', 'legacy_superadmin')"))
+
+    preflight_bad_row = run_full_chain_preflight(eng, Base.metadata, current_rev="0006_prr02b_trial_backfill")
+    assert preflight_bad_row["ok"] is False
+    assert any("violate check constraint 'users_role_check'" in b for b in preflight_bad_row["blockers"])
+    eng.dispose()

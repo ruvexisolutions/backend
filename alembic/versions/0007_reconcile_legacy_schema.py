@@ -67,10 +67,21 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
                     f"Unsafe missing NOT NULL column {tname}.{cname}: no explicit static ORM default and {rc} existing rows."
                 )
 
+    live_cols_by_table: Dict[str, set] = {}
+    for tname in inspector.get_table_names():
+        live_cols_by_table[tname] = {c["name"] for c in inspector.get_columns(tname)}
+
     # 2. Primary key mismatches
     for tname, pk_diff in audit["primary_key_mismatches"].items():
         orm_pk = pk_diff["orm"]
         live_pk = pk_diff["live"]
+        live_cols = live_cols_by_table.get(tname, set())
+        missing_pk_cols = [c for c in orm_pk if c not in live_cols]
+        if missing_pk_cols:
+            blockers.append(
+                f"Primary key column(s) missing on {tname}: {missing_pk_cols} (required for PK {orm_pk})."
+            )
+            continue
         if live_pk:
             blockers.append(f"Primary key mismatch on {tname}: live={live_pk}, expected={orm_pk}. Manual remediation required.")
         elif orm_pk:
@@ -114,11 +125,12 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
                         f"Nullability mismatch on {tname}.{cname}: ORM requires NOT NULL, but {null_cnt} NULL rows exist."
                     )
 
-    # 5. Foreign keys (missing or mismatched ON DELETE): check orphans before any DDL
+    # 5. Foreign keys (missing or mismatched ON DELETE): check column existence & orphans before any DDL
     for table in Base.metadata.sorted_tables:
         tname = table.name
         if not inspector.has_table(tname):
             continue
+        live_cols = live_cols_by_table.get(tname, set())
         missing_fks = set(audit["missing_foreign_keys"].get(tname, []))
         mismatched_fks = {m["fk"] for m in audit["foreign_key_mismatches"].get(tname, [])}
         if not missing_fks and not mismatched_fks:
@@ -131,7 +143,17 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
             short_str = f"{','.join(cols)}->{ref_tbl}"
             if sig_str not in missing_fks and short_str not in mismatched_fks:
                 continue
+            missing_child_cols = [c for c in cols if c not in live_cols]
+            if missing_child_cols:
+                continue
             if not inspector.has_table(ref_tbl):
+                continue
+            ref_live_cols = live_cols_by_table.get(ref_tbl, set())
+            missing_parent_cols = [rc for rc in ref_cols if rc not in ref_live_cols]
+            if missing_parent_cols:
+                blockers.append(
+                    f"Missing FK parent column(s) on {ref_tbl}: {missing_parent_cols} referenced by {tname}({','.join(cols)})."
+                )
                 continue
             not_null = " AND ".join(f'c."{c}" IS NOT NULL' for c in cols)
             join_on = " AND ".join(f'c."{c}" = p."{rc}"' for c, rc in zip(cols, ref_cols))
@@ -144,11 +166,12 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
                     f"Orphaned foreign keys on {tname}({','.join(cols)}) -> {ref_tbl}({','.join(ref_cols)}): {orphans} rows."
                 )
 
-    # 6. Unique constraints and unique indexes: check duplicates before DDL
+    # 6. Unique constraints and unique indexes: check column existence & duplicates before DDL
     for table in Base.metadata.sorted_tables:
         tname = table.name
         if not inspector.has_table(tname):
             continue
+        live_cols = live_cols_by_table.get(tname, set())
         missing_uqs = set(audit["missing_unique_constraints"].get(tname, []))
         for uq in table.constraints:
             if uq.__class__.__name__ != "UniqueConstraint":
@@ -156,6 +179,9 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
             cols = [c.name for c in uq.columns]
             key_label = uq.name or ",".join(cols)
             if key_label not in missing_uqs:
+                continue
+            missing_uq_cols = [c for c in cols if c not in live_cols]
+            if missing_uq_cols:
                 continue
             where_clause = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
             group_clause = ", ".join(f'"{c}"' for c in cols)
@@ -175,8 +201,11 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
         for idx in table.indexes:
             if not idx.name or (idx.name not in missing_idx_names and idx.name not in mismatched_idx_names):
                 continue
+            cols = [c.name for c in idx.columns]
+            missing_idx_cols = [c for c in cols if c not in live_cols]
+            if missing_idx_cols:
+                continue
             if idx.unique:
-                cols = [c.name for c in idx.columns]
                 where_clause = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
                 group_clause = ", ".join(f'"{c}"' for c in cols)
                 dups = bind.execute(
@@ -190,15 +219,24 @@ def _plan_reconciliation(bind: Any) -> Tuple[Dict[str, Any], List[str]]:
                         f"Cannot apply unique index {idx.name} on {tname}: {dups} duplicate groups found."
                     )
 
-    # 7. Check constraints
-    if is_pg and "users" in audit["missing_check_constraints"]:
-        invalid_roles = bind.execute(
-            text(f'SELECT COUNT(*) FROM "users" WHERE "role" IS NOT NULL AND NOT ({USERS_ROLE_CHECK_SQL})')
-        ).scalar() or 0
-        if invalid_roles > 0:
-            blockers.append(
-                f"Cannot add users_role_check: {invalid_roles} users have roles outside allowed values."
-            )
+    # 7. Check constraints (never auto-drop conflicting/unknown check constraints)
+    if is_pg:
+        if "users" in audit["missing_check_constraints"]:
+            users_cols = live_cols_by_table.get("users", set())
+            if "role" in users_cols:
+                invalid_roles = bind.execute(
+                    text(f'SELECT COUNT(*) FROM "users" WHERE "role" IS NOT NULL AND NOT ({USERS_ROLE_CHECK_SQL})')
+                ).scalar() or 0
+                if invalid_roles > 0:
+                    blockers.append(
+                        f"Cannot add users_role_check: {invalid_roles} users have roles outside allowed values."
+                    )
+        for tname, mismatches in audit.get("check_constraint_mismatches", {}).items():
+            for mm in mismatches:
+                blockers.append(
+                    f"Check constraint conflict/mismatch on {tname}.{mm['name']} ({mm['reason']}): "
+                    f"manual review required; preflight will not auto-drop check constraints."
+                )
 
     return audit, blockers
 
