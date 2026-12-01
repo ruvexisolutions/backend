@@ -400,30 +400,35 @@ def seed_outlookgood9_catalog_if_empty():
 
 EXPECTED_ALEMBIC_HEAD = "0007_reconcile_legacy_schema"
 
-_REQUIRED_SCHEMA_SPEC = {
-    "salons": ("id", "slug", "subscription_status", "trial_ends_at"),
-    "users": ("id", "salon_id", "is_active", "token_version", "sessions_revoked_at"),
-    "invitations": ("id", "is_revoked"),
-    "invoices": ("id", "salon_id", "idempotency_key"),
-    "payments": ("id", "salon_id", "provider_ref_id"),
-    "whatsapp_message_logs": ("id", "delivery_status"),
-    "whatsapp_notification_preferences": ("id", "salon_id"),
-    "ai_usage_records": ("id", "tenant_id"),
-    "ai_audit_logs": ("id", "event_type"),
-    "ai_receptionist_settings": ("id", "salon_id"),
-    "marketing_campaigns": ("id", "salon_id", "status"),
-    "marketing_campaign_offers": ("id", "salon_id"),
-    "marketing_consent_records": ("id", "salon_id"),
-    "marketing_campaign_recipients": ("id", "campaign_id"),
-    "marketing_campaign_events": ("id", "campaign_id"),
-}
-
 _SCHEDULER_REQUIRED_TABLES = (
     "salons",
     "whatsapp_message_logs",
     "whatsapp_notification_preferences",
     "marketing_campaigns",
 )
+
+
+def _norm_type_family(type_obj_or_str) -> tuple[str, int | None]:
+    raw = str(type_obj_or_str).strip().lower()
+    if "bool" in raw:
+        return ("boolean", None)
+    if "int" in raw:
+        return ("integer", None)
+    if any(k in raw for k in ("float", "double", "real", "numeric", "decimal")):
+        return ("float", None)
+    if any(k in raw for k in ("datetime", "timestamp")):
+        return ("datetime", None)
+    if "text" in raw:
+        return ("text", None)
+    if "char" in raw or "string" in raw:
+        length = None
+        if "(" in raw and ")" in raw:
+            try:
+                length = int(raw.split("(", 1)[1].split(")", 1)[0].split(",")[0].strip())
+            except ValueError:
+                length = None
+        return ("string", length)
+    return (raw, None)
 
 
 def _is_production_env() -> bool:
@@ -462,28 +467,113 @@ def check_migration_status() -> dict:
 
 
 def check_schema_compatibility() -> dict:
-    """Read-only verification of DB connectivity, critical tables/columns, and scheduler dependencies."""
+    """Read-only verification of DB connectivity, full ORM metadata parity, and scheduler dependencies."""
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         inspector = inspect(engine)
+        is_pg = engine.dialect.name == "postgresql"
         existing_tables = set(inspector.get_table_names())
-        missing_tables = [t for t in _REQUIRED_SCHEMA_SPEC if t not in existing_tables]
-        missing_columns = {}
-        for tbl, req_cols in _REQUIRED_SCHEMA_SPEC.items():
-            if tbl not in existing_tables:
+        orm_tables = Base.metadata.sorted_tables
+
+        missing_tables: list[str] = []
+        missing_columns: dict[str, list[str]] = {}
+        type_mismatches: dict[str, dict[str, dict[str, str]]] = {}
+        nullability_mismatches: dict[str, dict[str, dict[str, bool]]] = {}
+        default_mismatches: dict[str, list[str]] = {}
+        missing_foreign_keys: dict[str, list[str]] = {}
+        missing_unique_constraints: dict[str, list[str]] = {}
+        missing_indexes: dict[str, list[str]] = {}
+        missing_check_constraints: dict[str, list[str]] = {}
+
+        for table in orm_tables:
+            tname = table.name
+            if tname not in existing_tables:
+                missing_tables.append(tname)
                 continue
-            live_cols = {c["name"] for c in inspector.get_columns(tbl)}
-            missing = [c for c in req_cols if c not in live_cols]
-            if missing:
-                missing_columns[tbl] = missing
+
+            live_cols = {c["name"]: c for c in inspector.get_columns(tname)}
+            for col in table.columns:
+                if col.name not in live_cols:
+                    missing_columns.setdefault(tname, []).append(col.name)
+                    continue
+                lc = live_cols[col.name]
+                orm_fam, orm_len = _norm_type_family(col.type)
+                live_fam, live_len = _norm_type_family(lc.get("type"))
+                if orm_fam != live_fam or (orm_fam == "string" and orm_len and live_len and live_len < orm_len):
+                    type_mismatches.setdefault(tname, {})[col.name] = {
+                        "orm": str(col.type),
+                        "live": str(lc.get("type")),
+                    }
+                if not (not is_pg and col.primary_key) and bool(col.nullable) != bool(lc.get("nullable")):
+                    nullability_mismatches.setdefault(tname, {})[col.name] = {
+                        "orm_nullable": bool(col.nullable),
+                        "live_nullable": bool(lc.get("nullable")),
+                    }
+                if is_pg and col.server_default is not None and lc.get("default") is None:
+                    default_mismatches.setdefault(tname, []).append(col.name)
+
+            live_fks = {
+                (tuple(fk.get("constrained_columns") or []), fk.get("referred_table"), tuple(fk.get("referred_columns") or []))
+                for fk in inspector.get_foreign_keys(tname)
+            }
+            for fk in table.foreign_keys:
+                sig = ((fk.parent.name,), fk.column.table.name, (fk.column.name,))
+                if sig not in live_fks:
+                    missing_foreign_keys.setdefault(tname, []).append(
+                        f"{fk.parent.name}->{fk.column.table.name}.{fk.column.name}"
+                    )
+
+            live_uq_colsets = {
+                tuple(sorted(uq.get("column_names") or [])) for uq in inspector.get_unique_constraints(tname)
+            } | {
+                tuple(sorted(ix.get("column_names") or [])) for ix in inspector.get_indexes(tname) if ix.get("unique")
+            }
+            for uq in table.constraints:
+                if uq.__class__.__name__ != "UniqueConstraint":
+                    continue
+                cols = sorted(c.name for c in uq.columns)
+                if tuple(cols) not in live_uq_colsets:
+                    missing_unique_constraints.setdefault(tname, []).append(uq.name or ",".join(cols))
+
+            live_idxs = {ix["name"] for ix in inspector.get_indexes(tname) if ix.get("name")}
+            for idx in table.indexes:
+                if idx.name and idx.name not in live_idxs:
+                    missing_indexes.setdefault(tname, []).append(idx.name)
+
+        if is_pg and "users" in existing_tables:
+            live_checks = {ck.get("name") for ck in inspector.get_check_constraints("users")}
+            if "users_role_check" not in live_checks:
+                missing_check_constraints["users"] = ["users_role_check"]
+
+        mig = check_migration_status()
+        require_alembic = engine.dialect.name != "sqlite" or _is_production_env()
+        migration_version_mismatch = (mig["status"] != "current") if require_alembic else False
+
         scheduler_missing = [t for t in _SCHEDULER_REQUIRED_TABLES if t not in existing_tables]
-        schema_ok = not missing_tables and not missing_columns
+        schema_ok = not (
+            missing_tables
+            or missing_columns
+            or type_mismatches
+            or nullability_mismatches
+            or missing_foreign_keys
+            or missing_unique_constraints
+            or missing_indexes
+            or missing_check_constraints
+        )
         return {
             "db_connected": True,
             "schema_compatible": schema_ok,
             "missing_tables": missing_tables,
             "missing_columns": missing_columns,
+            "type_mismatches": type_mismatches,
+            "nullability_mismatches": nullability_mismatches,
+            "default_mismatches": default_mismatches,
+            "missing_foreign_keys": missing_foreign_keys,
+            "missing_unique_constraints": missing_unique_constraints,
+            "missing_indexes": missing_indexes,
+            "missing_check_constraints": missing_check_constraints,
+            "migration_version_mismatch": migration_version_mismatch,
             "scheduler_ready": len(scheduler_missing) == 0,
             "scheduler_missing_tables": scheduler_missing,
         }
@@ -491,11 +581,19 @@ def check_schema_compatibility() -> dict:
         return {
             "db_connected": False,
             "schema_compatible": False,
-            "missing_tables": list(_REQUIRED_SCHEMA_SPEC.keys()),
+            "missing_tables": [t.name for t in Base.metadata.sorted_tables],
             "missing_columns": {},
+            "type_mismatches": {},
+            "nullability_mismatches": {},
+            "default_mismatches": {},
+            "missing_foreign_keys": {},
+            "missing_unique_constraints": {},
+            "missing_indexes": {},
+            "missing_check_constraints": {},
+            "migration_version_mismatch": True,
             "scheduler_ready": False,
             "scheduler_missing_tables": list(_SCHEDULER_REQUIRED_TABLES),
-            "error": str(ex),
+            "error": type(ex).__name__,
         }
 
 
@@ -641,6 +739,13 @@ async def health_check():
             "schema_compatible": schema["schema_compatible"],
             "missing_tables": schema["missing_tables"],
             "missing_columns": schema["missing_columns"],
+            "type_mismatches": schema["type_mismatches"],
+            "nullability_mismatches": schema["nullability_mismatches"],
+            "missing_foreign_keys": schema["missing_foreign_keys"],
+            "missing_unique_constraints": schema["missing_unique_constraints"],
+            "missing_indexes": schema["missing_indexes"],
+            "missing_check_constraints": schema["missing_check_constraints"],
+            "migration_version_mismatch": schema["migration_version_mismatch"],
         },
         "scheduler": {
             "ready": schema["scheduler_ready"],
@@ -654,9 +759,11 @@ async def readiness_check():
     """Strict readiness probe: returns 503 if DB is unreachable or schema/migrations are incompatible."""
     mig = check_migration_status()
     schema = check_schema_compatibility()
-    require_alembic = engine.dialect.name != "sqlite" or _is_production_env()
-    mig_ready = (mig["status"] == "current") if require_alembic else True
-    ready = bool(schema["db_connected"] and schema["schema_compatible"] and mig_ready)
+    ready = bool(
+        schema["db_connected"]
+        and schema["schema_compatible"]
+        and not schema["migration_version_mismatch"]
+    )
     payload = {
         "ready": ready,
         "api_process": "ok",
@@ -665,6 +772,13 @@ async def readiness_check():
             "schema_compatible": schema["schema_compatible"],
             "missing_tables": schema["missing_tables"],
             "missing_columns": schema["missing_columns"],
+            "type_mismatches": schema["type_mismatches"],
+            "nullability_mismatches": schema["nullability_mismatches"],
+            "missing_foreign_keys": schema["missing_foreign_keys"],
+            "missing_unique_constraints": schema["missing_unique_constraints"],
+            "missing_indexes": schema["missing_indexes"],
+            "missing_check_constraints": schema["missing_check_constraints"],
+            "migration_version_mismatch": schema["migration_version_mismatch"],
         },
         "migration_status": mig,
         "scheduler": {
