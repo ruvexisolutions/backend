@@ -348,8 +348,15 @@ def test_live_postgresql_v3_all_scenarios():
     from alembic.operations import Operations
     with eng.begin() as conn:
         # Re-run 0007 directly to verify default remediation
-        import importlib
-        mod_0007 = importlib.import_module("alembic.versions.0007_reconcile_legacy_schema")
+        import importlib.util
+        from pathlib import Path
+        spec_0007 = importlib.util.spec_from_file_location(
+            "rev_0007_reconcile",
+            Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0007_reconcile_legacy_schema.py",
+        )
+        mod_0007 = importlib.util.module_from_spec(spec_0007)
+        assert spec_0007.loader is not None
+        spec_0007.loader.exec_module(mod_0007)
         ctx = MigrationContext.configure(conn)
         with Operations.context(ctx):
             mod_0007.upgrade()
