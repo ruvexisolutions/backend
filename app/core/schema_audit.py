@@ -123,7 +123,8 @@ def parse_type_semantics(type_obj_or_str: Any, is_pg: bool) -> Tuple[str, Option
     if any(k in raw for k in ("float", "double", "real")):
         return ("float", None)
     if is_pg:
-        if "timestamp with time zone" in raw or "timestamptz" in raw:
+        has_tz = bool(getattr(type_obj_or_str, "timezone", False))
+        if has_tz or "timestamp with time zone" in raw or "timestamptz" in raw or "timezone=true" in raw:
             return ("timestamptz", None)
         if "timestamp" in raw or "datetime" in raw:
             return ("timestamp", None)
@@ -584,7 +585,13 @@ def run_full_chain_preflight(
                 blockers.append(
                     f"{tname}: primary key column(s) missing in DB: {missing_pk_cols}"
                 )
-            elif tname in audit["primary_key_mismatches"] and pk_cols and rcount > 0:
+            elif tname in audit["primary_key_mismatches"]:
+                live_pk = audit["primary_key_mismatches"][tname].get("live") or []
+                if live_pk:
+                    blockers.append(
+                        f"{tname}: primary key mismatch (live={live_pk}, expected={pk_cols})"
+                    )
+                elif pk_cols and rcount > 0:
                 q_pk = ", ".join(_quote_ident(c) for c in pk_cols)
                 null_cond = " OR ".join(f"{_quote_ident(c)} IS NULL" for c in pk_cols)
                 pk_nulls = int(
