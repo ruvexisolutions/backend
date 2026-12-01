@@ -72,25 +72,37 @@ class SalonModel(Base):
     whatsapp_error_message = Column(Text, nullable=True)
     whatsapp_templates_status = Column(String(64), default="APPROVED (3 Active)")
 
+    def effective_trial_ends_at(self) -> Optional[datetime]:
+        """Returns trial_ends_at if set; for legacy null trial_ends_at with trial_started_at, derives trial_started_at + 7 days."""
+        if self.trial_ends_at is not None:
+            return self.trial_ends_at
+        if (self.subscription_status or "").strip().lower() == "trial" and self.trial_started_at is not None:
+            return self.trial_started_at + timedelta(days=7)
+        return None
+
     def is_trial_active(self, now: Optional[datetime] = None) -> bool:
-        if self.subscription_status == "active":
+        status_val = (self.subscription_status or "").strip().lower()
+        if status_val == "active":
             return True
-        if self.subscription_status == "trial" and self.trial_ends_at:
+        if status_val == "trial":
+            effective_end = self.effective_trial_ends_at()
+            if effective_end is None:
+                return False
             current = now or datetime.utcnow()
-            return current < self.trial_ends_at
+            return current < effective_end
         return False
 
     def trial_days_left(self, now: Optional[datetime] = None) -> int:
-        if self.subscription_status == "active":
+        status_val = (self.subscription_status or "").strip().lower()
+        if status_val != "trial":
             return 0
-        if self.subscription_status != "trial":
+        effective_end = self.effective_trial_ends_at()
+        if effective_end is None:
             return 0
-        if not self.trial_ends_at:
-            return 7
         current = now or datetime.utcnow()
-        if current >= self.trial_ends_at:
+        if current >= effective_end:
             return 0
-        delta = self.trial_ends_at - current
+        delta = effective_end - current
         return max(0, delta.days)
 
     def to_dict(self):

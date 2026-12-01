@@ -26,6 +26,13 @@ def _resolve_public_salon(db: Session, salon_slug: str) -> SalonModel:
     salon = db.query(SalonModel).filter(SalonModel.slug == salon_slug).first()
     if not salon:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Salon not found.")
+    if (salon.subscription_status or "").strip().lower() == "suspended":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This salon is not currently accepting online bookings.")
+    if not salon.is_trial_active():
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Website chat booking is unavailable because this salon's 7-day trial or subscription has expired.",
+        )
     return salon
 
 

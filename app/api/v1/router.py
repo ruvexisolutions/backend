@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Body, Request, status, Query
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -1866,6 +1867,7 @@ def get_subscription_status(
     _, salon = context
     now = _utc_now()
     trial_active = salon.is_trial_active(now=now)
+    effective_end = salon.effective_trial_ends_at()
     raw_status = (salon.subscription_status or "trial").strip().lower()
     effective_status = "expired" if (raw_status == "trial" and not trial_active) else raw_status
 
@@ -1875,7 +1877,7 @@ def get_subscription_status(
         "isTrialActive": trial_active,
         "trialDaysLeft": salon.trial_days_left(now=now),
         "trialStartedAt": salon.trial_started_at.isoformat() if salon.trial_started_at else None,
-        "trialEndsAt": salon.trial_ends_at.isoformat() if salon.trial_ends_at else None,
+        "trialEndsAt": effective_end.isoformat() if effective_end else None,
         "upgradeEligible": raw_status != "active",
         "razorpayConfigured": razorpay_service.is_configured,
         "conciergeWhatsapp": os.getenv("PLATFORM_WHATSAPP_NUMBER", ""),
@@ -6738,9 +6740,24 @@ def _serialize_public_salon(salon: SalonModel) -> Dict[str, Any]:
 
 @router.get("/public/salons", tags=["PublicBooking"])
 def list_public_salons(db: Session = Depends(get_db)):
-    """Returns active salons for the /book public directory without leaking internal billing or PII."""
+    """Returns operationally entitled salons (active paid or unexpired trial) for the /book directory."""
+    now = _utc_now()
+    legacy_cutoff = now - timedelta(days=7)
     salons = db.query(SalonModel).filter(
-        SalonModel.subscription_status.in_(["trial", "active"])
+        or_(
+            SalonModel.subscription_status == "active",
+            and_(
+                SalonModel.subscription_status == "trial",
+                or_(
+                    SalonModel.trial_ends_at > now,
+                    and_(
+                        SalonModel.trial_ends_at.is_(None),
+                        SalonModel.trial_started_at.isnot(None),
+                        SalonModel.trial_started_at > legacy_cutoff,
+                    ),
+                ),
+            ),
+        )
     ).all()
     return {"salons": [_serialize_public_salon(s) for s in salons]}
 
@@ -6751,13 +6768,22 @@ def get_public_salon_profile(
     date: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """Loads public salon metadata, online-bookable services, stylists, and booked slots."""
+    """Loads public salon metadata, online-bookable services, stylists, and booked slots for entitled salons."""
     slug_clean = (salon_slug or "").strip().lower()
     salon = db.query(SalonModel).filter(
         (SalonModel.slug.ilike(slug_clean)) | (SalonModel.id == salon_slug)
     ).first()
     if not salon:
         raise HTTPException(status_code=404, detail="Salon booking page not found.")
+
+    now = _utc_now()
+    if (salon.subscription_status or "").strip().lower() == "suspended":
+        raise HTTPException(status_code=403, detail="This salon is not currently accepting online bookings.")
+    if not is_salon_operationally_entitled(salon, now=now):
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Online booking is unavailable because this salon's 7-day trial or subscription has expired.",
+        )
 
     services = [
         s.to_dict()
@@ -6819,8 +6845,14 @@ def create_public_booking(
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found.")
 
-    if salon.subscription_status == "suspended":
+    now = _utc_now()
+    if (salon.subscription_status or "").strip().lower() == "suspended":
         raise HTTPException(status_code=403, detail="This salon is not currently accepting online bookings.")
+    if not is_salon_operationally_entitled(salon, now=now):
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Online booking is unavailable because this salon's 7-day trial or subscription has expired.",
+        )
 
     customer_name = str(data.get("customerName") or "").strip()
     customer_phone = str(data.get("customerPhone") or "").strip()
