@@ -2,6 +2,7 @@ import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 from app.core.database import engine, Base, SessionLocal
 from app.core.seed import seed_database
@@ -397,7 +398,32 @@ def seed_outlookgood9_catalog_if_empty():
         db.close()
 
 
-EXPECTED_ALEMBIC_HEAD = "0003_s2_01_ai_foundation"
+EXPECTED_ALEMBIC_HEAD = "0007_reconcile_legacy_schema"
+
+_REQUIRED_SCHEMA_SPEC = {
+    "salons": ("id", "slug", "subscription_status", "trial_ends_at"),
+    "users": ("id", "salon_id", "is_active", "token_version", "sessions_revoked_at"),
+    "invitations": ("id", "is_revoked"),
+    "invoices": ("id", "salon_id", "idempotency_key"),
+    "payments": ("id", "salon_id", "provider_ref_id"),
+    "whatsapp_message_logs": ("id", "delivery_status"),
+    "whatsapp_notification_preferences": ("id", "salon_id"),
+    "ai_usage_records": ("id", "tenant_id"),
+    "ai_audit_logs": ("id", "event_type"),
+    "ai_receptionist_settings": ("id", "salon_id"),
+    "marketing_campaigns": ("id", "salon_id", "status"),
+    "marketing_campaign_offers": ("id", "salon_id"),
+    "marketing_consent_records": ("id", "salon_id"),
+    "marketing_campaign_recipients": ("id", "campaign_id"),
+    "marketing_campaign_events": ("id", "campaign_id"),
+}
+
+_SCHEDULER_REQUIRED_TABLES = (
+    "salons",
+    "whatsapp_message_logs",
+    "whatsapp_notification_preferences",
+    "marketing_campaigns",
+)
 
 
 def _is_production_env() -> bool:
@@ -435,6 +461,44 @@ def check_migration_status() -> dict:
         }
 
 
+def check_schema_compatibility() -> dict:
+    """Read-only verification of DB connectivity, critical tables/columns, and scheduler dependencies."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        inspector = inspect(engine)
+        existing_tables = set(inspector.get_table_names())
+        missing_tables = [t for t in _REQUIRED_SCHEMA_SPEC if t not in existing_tables]
+        missing_columns = {}
+        for tbl, req_cols in _REQUIRED_SCHEMA_SPEC.items():
+            if tbl not in existing_tables:
+                continue
+            live_cols = {c["name"] for c in inspector.get_columns(tbl)}
+            missing = [c for c in req_cols if c not in live_cols]
+            if missing:
+                missing_columns[tbl] = missing
+        scheduler_missing = [t for t in _SCHEDULER_REQUIRED_TABLES if t not in existing_tables]
+        schema_ok = not missing_tables and not missing_columns
+        return {
+            "db_connected": True,
+            "schema_compatible": schema_ok,
+            "missing_tables": missing_tables,
+            "missing_columns": missing_columns,
+            "scheduler_ready": len(scheduler_missing) == 0,
+            "scheduler_missing_tables": scheduler_missing,
+        }
+    except Exception as ex:
+        return {
+            "db_connected": False,
+            "schema_compatible": False,
+            "missing_tables": list(_REQUIRED_SCHEMA_SPEC.keys()),
+            "missing_columns": {},
+            "scheduler_ready": False,
+            "scheduler_missing_tables": list(_SCHEDULER_REQUIRED_TABLES),
+            "error": str(ex),
+        }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     is_sqlite = engine.dialect.name == "sqlite"
@@ -457,17 +521,35 @@ async def lifespan(app: FastAPI):
                 f"Run 'alembic upgrade head' explicitly."
             )
 
-    # Never call destructive wipe_all_data() during normal application startup.
-    seed_outlookgood9_catalog_if_empty()
+    schema_status = check_schema_compatibility()
+    app.state.schema_compatible = schema_status["schema_compatible"]
+    app.state.scheduler_ready = schema_status["scheduler_ready"]
+
+    if schema_status["schema_compatible"]:
+        # Never call destructive wipe_all_data() during normal application startup.
+        seed_outlookgood9_catalog_if_empty()
+    else:
+        print(
+            "[Database Schema Incompatible] Skipping optional catalog seed. "
+            f"missing_tables={schema_status['missing_tables']}, "
+            f"missing_columns={schema_status['missing_columns']}"
+        )
 
     from app.services.ai.config import AISettings
     ai_ok, ai_issues = AISettings.from_env().validate_config()
     if not ai_ok:
         print(f"[AI Config Notice] {'; '.join(ai_issues)}")
 
-    whatsapp_scheduler.start()
-    yield
-    await whatsapp_scheduler.stop()
+    if schema_status["scheduler_ready"]:
+        whatsapp_scheduler.start()
+        yield
+        await whatsapp_scheduler.stop()
+    else:
+        print(
+            "[WhatsApp Scheduler Degraded] Required tables missing "
+            f"({schema_status['scheduler_missing_tables']}); scheduler polling disabled until schema is migrated."
+        )
+        yield
 
 app = FastAPI(
     title="Ruvexi Solutions Platform API",
@@ -502,6 +584,17 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    if (
+        _is_production_env()
+        and getattr(app.state, "schema_compatible", True) is False
+        and request.url.path not in ("/health", "/health/ready", "/", "/docs", "/openapi.json")
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Database schema migration required before serving business operations.",
+            },
+        )
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -535,12 +628,51 @@ app.include_router(style_studio_router)
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Health check endpoint used by uptime monitors and container orchestration."""
+    mig = check_migration_status()
+    schema = check_schema_compatibility()
     return {
-        "status": "healthy",
+        "status": "healthy" if schema["schema_compatible"] else "degraded",
+        "api_process": "ok",
         "service": "Ruvexi-api",
         "version": "1.0.0",
-        "migration_status": check_migration_status(),
+        "migration_status": mig,
+        "database": {
+            "connected": schema["db_connected"],
+            "schema_compatible": schema["schema_compatible"],
+            "missing_tables": schema["missing_tables"],
+            "missing_columns": schema["missing_columns"],
+        },
+        "scheduler": {
+            "ready": schema["scheduler_ready"],
+            "missing_tables": schema["scheduler_missing_tables"],
+        },
     }
+
+
+@app.get("/health/ready", tags=["Health"])
+async def readiness_check():
+    """Strict readiness probe: returns 503 if DB is unreachable or schema/migrations are incompatible."""
+    mig = check_migration_status()
+    schema = check_schema_compatibility()
+    require_alembic = engine.dialect.name != "sqlite" or _is_production_env()
+    mig_ready = (mig["status"] == "current") if require_alembic else True
+    ready = bool(schema["db_connected"] and schema["schema_compatible"] and mig_ready)
+    payload = {
+        "ready": ready,
+        "api_process": "ok",
+        "database": {
+            "connected": schema["db_connected"],
+            "schema_compatible": schema["schema_compatible"],
+            "missing_tables": schema["missing_tables"],
+            "missing_columns": schema["missing_columns"],
+        },
+        "migration_status": mig,
+        "scheduler": {
+            "ready": schema["scheduler_ready"],
+            "missing_tables": schema["scheduler_missing_tables"],
+        },
+    }
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 @app.get("/", tags=["Root"])
 async def root():
