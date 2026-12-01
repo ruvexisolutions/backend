@@ -267,6 +267,19 @@ def inspect_orm_vs_db(bind: Any, metadata: sa.MetaData, expected_head: Optional[
                             "orm_default": orm_def,
                             "live_default": live_def,
                         }
+                    elif (
+                        orm_def is None
+                        and live_def is not None
+                        and col.default is not None
+                        and getattr(col.default, "is_scalar", False)
+                        and not callable(col.default.arg)
+                    ):
+                        scalar_def = _norm_default(col.default.arg)
+                        if scalar_def is not None and scalar_def != live_def:
+                            default_mismatches.setdefault(tname, {})[col.name] = {
+                                "orm_default": scalar_def,
+                                "live_default": live_def,
+                            }
 
             # 3. Foreign keys (including composite FKs and ON DELETE behavior)
             live_fk_list = inspector.get_foreign_keys(tname)
