@@ -151,17 +151,27 @@ def parse_type_semantics(type_obj_or_str: Any, is_pg: bool) -> Tuple[str, Option
 def _norm_default(val: Any) -> Optional[str]:
     if val is None:
         return None
+    if isinstance(val, bool):
+        return "true" if val else "false"
     s = str(val).strip()
     if "::" in s:
         s = s.split("::", 1)[0].strip()
     if s.startswith("(") and s.endswith(")"):
         s = s[1:-1].strip()
+    if len(s) >= 2 and s.startswith("'") and s.endswith("'"):
+        s = s[1:-1]
     low = s.lower()
-    if low in ("true", "1") and low == "true":
+    if low == "true":
         return "true"
-    if low in ("false", "0") and low == "false":
+    if low == "false":
         return "false"
-    return low
+    try:
+        num = float(low)
+        if num.is_integer():
+            return str(int(num))
+        return str(num)
+    except ValueError:
+        return low
 
 
 def _orm_expected_default(col: sa.Column) -> Optional[str]:
