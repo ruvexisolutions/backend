@@ -532,3 +532,173 @@ def test_live_postgresql_v4_all_scenarios():
     assert preflight_bad_row["ok"] is False
     assert any("violate check constraint 'users_role_check'" in b for b in preflight_bad_row["blockers"])
     eng.dispose()
+
+
+
+def test_v41_trial_backfill_impact_classification(tmp_path):
+    """V4.1: Read-only trial backfill impact report matches 0006 UPDATE predicates without modifying rows."""
+    from app.core.database import Base
+    from app.core.schema_audit import run_full_chain_preflight
+
+    db_file = tmp_path / "v41_trial_impact.db"
+    eng = create_engine(f"sqlite:///{db_file}")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
+            "trial_started_at DATETIME, trial_ends_at DATETIME, subscription_status VARCHAR(32))"
+        ))
+        conn.execute(text("INSERT INTO salons VALUES ('s_end', 'End Backfill', '2026-11-01 00:00:00', NULL, 'trial')"))
+        conn.execute(text("INSERT INTO salons VALUES ('s_exp', 'Would Expire', NULL, NULL, 'trial')"))
+        conn.execute(text("INSERT INTO salons VALUES ('s_act', 'Active', NULL, NULL, 'active')"))
+
+    report = run_full_chain_preflight(eng, Base.metadata, current_rev="0005_s2_08_ai_marketing")
+    assert report["ok"] is True
+    impact = report["info"]["salons_trial_backfill_impact"]
+    assert impact["eligible_for_end_date_backfill"] == 1
+    assert impact["would_mark_expired"] == 1
+    assert impact["unclassified_due_to_missing_columns"] == 0
+
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT subscription_status FROM salons WHERE id='s_exp'")).scalar() == "trial"
+        assert conn.execute(text("SELECT trial_ends_at FROM salons WHERE id='s_end'")).scalar() is None
+    eng.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv("TEST_POSTGRES_URL"),
+    reason="TEST_POSTGRES_URL not set — skipping live PostgreSQL V4.1 dependency safety suite",
+)
+def test_live_postgresql_v41_dependency_safety():
+    """V4.1: Live PostgreSQL 17 regression tests for Scenarios A through F."""
+    from app.core.database import Base
+    from app.core.schema_audit import PreflightBlockedError, inspect_orm_vs_db, run_full_chain_preflight
+
+    pg_url = os.environ["TEST_POSTGRES_URL"]
+    _assert_isolated_test_postgres_url(pg_url)
+    eng = create_engine(pg_url)
+    cfg = _alembic_cfg(pg_url)
+
+    def _reset_public():
+        with eng.begin() as conn:
+            conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
+
+    # Scenario A: Missing payments.provider_ref_id on populated legacy payments table
+    _reset_public()
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
+            "trial_started_at TIMESTAMP, trial_ends_at TIMESTAMP, subscription_status VARCHAR(32) DEFAULT 'trial')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "customer_name VARCHAR(128) NOT NULL, invoice_number VARCHAR(64), idempotency_key VARCHAR(128))"
+        ))
+        conn.execute(text(
+            "CREATE TABLE payments (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "invoice_id VARCHAR(64), amount DOUBLE PRECISION DEFAULT 0.0)"
+        ))
+        conn.execute(text("INSERT INTO salons (id, name, subscription_status) VALUES ('s_a', 'Salon A', 'active')"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, customer_name, invoice_number) VALUES ('i_a', 's_a', 'Cust A', 'INV-A')"))
+        conn.execute(text("INSERT INTO payments (id, salon_id, invoice_id, amount) VALUES ('p_a', 's_a', 'i_a', 250.0)"))
+
+    rep_a = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+    assert rep_a["ok"] is False
+    assert any("0002" in b and "payments.provider_ref_id" in b for b in rep_a["blockers"]), rep_a["blockers"]
+    with pytest.raises(PreflightBlockedError, match="payments.provider_ref_id"):
+        command.upgrade(cfg, "head")
+    assert "alembic_version" not in sa.inspect(eng).get_table_names()
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT amount FROM payments WHERE id='p_a'")).scalar() == 250.0
+
+    # Scenarios B, C, D: Missing salons.trial_started_at / trial_ends_at / subscription_status
+    for missing_col, keep_cols in (
+        ("trial_started_at", "trial_ends_at TIMESTAMP, subscription_status VARCHAR(32) DEFAULT 'trial'"),
+        ("trial_ends_at", "trial_started_at TIMESTAMP, subscription_status VARCHAR(32) DEFAULT 'trial'"),
+        ("subscription_status", "trial_started_at TIMESTAMP, trial_ends_at TIMESTAMP"),
+    ):
+        _reset_public()
+        with eng.begin() as conn:
+            conn.execute(text(f"CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, {keep_cols})"))
+            conn.execute(text("INSERT INTO salons (id, name) VALUES ('s_bcd', 'Salon BCD')"))
+
+        rep_bcd = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+        assert rep_bcd["ok"] is False
+        assert any("0006" in b and f"salons.{missing_col}" in b for b in rep_bcd["blockers"]), rep_bcd["blockers"]
+        impact = rep_bcd["info"]["salons_trial_backfill_impact"]
+        assert missing_col in impact["missing_columns"]
+        assert impact["unclassified_due_to_missing_columns"] == 1
+        with pytest.raises(PreflightBlockedError, match=f"salons.{missing_col}"):
+            command.upgrade(cfg, "head")
+        assert "alembic_version" not in sa.inspect(eng).get_table_names()
+
+    # Scenario E: Multiple simultaneous blockers collected in one pass
+    _reset_public()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL)"))
+        conn.execute(text("CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, customer_name VARCHAR(128) NOT NULL)"))
+        conn.execute(text("CREATE TABLE payments (id VARCHAR(64) PRIMARY KEY, invoice_id VARCHAR(64))"))
+        conn.execute(text("INSERT INTO salons (id, name) VALUES ('s_e', 'Salon E')"))
+        conn.execute(text("INSERT INTO invoices (id, customer_name) VALUES ('i_e', 'Cust E')"))
+        conn.execute(text("INSERT INTO payments (id, invoice_id) VALUES ('p_e', 'i_e')"))
+
+    rep_e = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+    assert rep_e["ok"] is False
+    joined_e = "\n".join(rep_e["blockers"])
+    assert "payments.provider_ref_id" in joined_e
+    assert "payments.salon_id" in joined_e
+    assert "invoices.salon_id" in joined_e
+    assert "salons.trial_started_at" in joined_e
+    assert "salons.trial_ends_at" in joined_e
+    assert "salons.subscription_status" in joined_e
+    with pytest.raises(PreflightBlockedError):
+        command.upgrade(cfg, "head")
+    assert "alembic_version" not in sa.inspect(eng).get_table_names()
+
+    # Scenario F: Existing valid production-like schema passes preflight, reconciles, preserves data, and is idempotent
+    _reset_public()
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE salons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
+            "slug VARCHAR(128), trial_started_at TIMESTAMP, trial_ends_at TIMESTAMP, "
+            "subscription_status VARCHAR(32) DEFAULT 'trial')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL REFERENCES salons(id) ON DELETE CASCADE, "
+            "name VARCHAR(128), email VARCHAR(128), password_hash VARCHAR(255), role VARCHAR(32))"
+        ))
+        conn.execute(text(
+            "CREATE TABLE customers (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "name VARCHAR(128), phone VARCHAR(32))"
+        ))
+        conn.execute(text(
+            "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "customer_name VARCHAR(128) NOT NULL, invoice_number VARCHAR(64), idempotency_key VARCHAR(128), grand_total DOUBLE PRECISION DEFAULT 0.0)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE payments (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
+            "invoice_id VARCHAR(64), provider_ref_id VARCHAR(128), amount DOUBLE PRECISION DEFAULT 0.0)"
+        ))
+        conn.execute(text("INSERT INTO salons (id, name, slug, trial_started_at, trial_ends_at, subscription_status) VALUES ('s_f1', 'Salon F1', 'salon-f1', '2026-11-01 00:00:00', NULL, 'trial')"))
+        conn.execute(text("INSERT INTO salons (id, name, slug, trial_started_at, trial_ends_at, subscription_status) VALUES ('s_f2', 'Salon F2', 'salon-f2', NULL, NULL, 'trial')"))
+        conn.execute(text("INSERT INTO invoices (id, salon_id, customer_name, invoice_number, idempotency_key, grand_total) VALUES ('i_f1', 's_f1', 'Cust F', 'INV-F1', 'ik_f1', 750.0)"))
+        conn.execute(text("INSERT INTO payments (id, salon_id, invoice_id, provider_ref_id, amount) VALUES ('p_f1', 's_f1', 'i_f1', 'ref_f1', 750.0)"))
+
+    rep_f = run_full_chain_preflight(eng, Base.metadata, current_rev=None)
+    assert rep_f["ok"] is True, rep_f["blockers"]
+    impact_f = rep_f["info"]["salons_trial_backfill_impact"]
+    assert impact_f["eligible_for_end_date_backfill"] == 1
+    assert impact_f["would_mark_expired"] == 1
+    assert impact_f["unclassified_due_to_missing_columns"] == 0
+
+    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "head")
+
+    diag_f = inspect_orm_vs_db(eng, Base.metadata)
+    assert diag_f["schema_compatible"] is True, diag_f
+    with eng.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == EXPECTED_ALEMBIC_HEAD
+        assert conn.execute(text("SELECT grand_total FROM invoices WHERE id='i_f1'")).scalar() == 750.0
+        assert conn.execute(text("SELECT provider_ref_id FROM payments WHERE id='p_f1'")).scalar() == "ref_f1"
+        assert conn.execute(text("SELECT subscription_status FROM salons WHERE id='s_f2'")).scalar() == "expired"
+        assert conn.execute(text("SELECT trial_ends_at FROM salons WHERE id='s_f1'")).scalar() is not None
+    eng.dispose()

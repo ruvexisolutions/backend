@@ -15,7 +15,7 @@ ALEMBIC_REVISION_CHAIN = [
     "0002_s1_01_to_s1_04_integrity",
     "0003_s2_01_ai_foundation",
     "0004_s2_07_ai_receptionist",
-    "0005_s2_08_ai_marketing_campaigns",
+    "0005_s2_08_ai_marketing",
     "0006_prr02b_trial_backfill",
     "0007_reconcile_legacy_schema",
 ]
@@ -519,11 +519,25 @@ def run_full_chain_preflight(
                     conn.execute(text(f"SELECT COUNT(*) FROM {_quote_ident(tname)}")).scalar() or 0
                 )
 
-        # Stage 0002 assumptions: financial duplicate keys if tables/columns already exist
+        # Stage 0002 assumptions: explicit dependency validation & financial duplicate keys
         if "0002_s1_01_to_s1_04_integrity" in pending:
+            # Parent FK targets for new tables created in 0002 (wallet_transactions, refunds)
+            for parent_tbl in ("salons", "customers", "invoices"):
+                if parent_tbl in existing_tables and "id" not in live_cols_by_table[parent_tbl]:
+                    blockers.append(
+                        f"0002_s1_01_to_s1_04_integrity preflight: existing table '{parent_tbl}' is missing required FK target column '{parent_tbl}.id' before 0002 table creation."
+                    )
+
             if "invoices" in existing_tables:
                 inv_cols = live_cols_by_table["invoices"]
-                if "salon_id" in inv_cols and "idempotency_key" in inv_cols:
+                if "salon_id" not in inv_cols:
+                    blockers.append(
+                        "0002_s1_01_to_s1_04_integrity preflight: existing table 'invoices' is missing required column 'invoices.salon_id' "
+                        "before financial duplicate-key check and uq_invoices_salon_idempotency (0002 does not add salon_id; manual remediation required before DDL)."
+                    )
+                if "idempotency_key" not in inv_cols:
+                    info["invoices_idempotency_key_added_by_0002"] = True
+                elif "salon_id" in inv_cols:
                     dups = int(
                         conn.execute(
                             text(
@@ -540,9 +554,16 @@ def run_full_chain_preflight(
                         blockers.append(
                             f"0002 preflight: {dups} duplicate (salon_id, idempotency_key) group(s) in invoices"
                         )
+
             if "payments" in existing_tables:
                 pay_cols = live_cols_by_table["payments"]
-                if "salon_id" in pay_cols and "provider_ref_id" in pay_cols:
+                missing_pay_cols = [c for c in ("salon_id", "provider_ref_id") if c not in pay_cols]
+                for mcol in missing_pay_cols:
+                    blockers.append(
+                        f"0002_s1_01_to_s1_04_integrity preflight: existing table 'payments' is missing required column 'payments.{mcol}' "
+                        f"before financial duplicate-key check and uq_payments_salon_ref (0002 does not add {mcol} and executes before 0007; manual remediation required before DDL)."
+                    )
+                if not missing_pay_cols:
                     dups = int(
                         conn.execute(
                             text(
@@ -560,26 +581,64 @@ def run_full_chain_preflight(
                             f"0002 preflight: {dups} duplicate (salon_id, provider_ref_id) group(s) in payments"
                         )
 
-        # Stage 0006 assumptions: trial backfill impact visibility
+        # Stage 0004 & 0005 assumptions: FK target columns on existing parent tables
+        if "0004_s2_07_ai_receptionist" in pending:
+            for parent_tbl in ("salons", "users", "customers"):
+                if parent_tbl in existing_tables and "id" not in live_cols_by_table[parent_tbl]:
+                    blockers.append(
+                        f"0004_s2_07_ai_receptionist preflight: existing table '{parent_tbl}' is missing required FK target column '{parent_tbl}.id'."
+                    )
+        if "0005_s2_08_ai_marketing" in pending:
+            for parent_tbl in ("salons", "users", "customers", "whatsapp_templates", "whatsapp_message_logs"):
+                if parent_tbl in existing_tables and "id" not in live_cols_by_table[parent_tbl]:
+                    blockers.append(
+                        f"0005_s2_08_ai_marketing preflight: existing table '{parent_tbl}' is missing required FK target column '{parent_tbl}.id'."
+                    )
+
+        # Stage 0006 assumptions: explicit required columns & exact read-only trial backfill impact
         if "0006_prr02b_trial_backfill" in pending and "salons" in existing_tables:
             salon_cols = live_cols_by_table["salons"]
-            needed_0006 = {"id", "created_at", "trial_started_at", "trial_ends_at", "subscription_status", "subscription_plan"}
-            missing_0006 = sorted(needed_0006 - set(salon_cols.keys()))
+            required_0006 = ("trial_started_at", "trial_ends_at", "subscription_status")
+            missing_0006 = [c for c in required_0006 if c not in salon_cols]
             if missing_0006:
-                warnings.append(
-                    f"0006 preflight: salons missing {missing_0006} (will be reconciled in 0007)"
-                )
+                for mcol in missing_0006:
+                    blockers.append(
+                        f"0006_prr02b_trial_backfill preflight: existing table 'salons' is missing required column 'salons.{mcol}' "
+                        f"needed by 0006 trial backfill UPDATEs (0006 executes before 0007_reconcile_legacy_schema; manual remediation required before DDL)."
+                    )
+                info["salons_trial_backfill_impact"] = {
+                    "eligible_for_end_date_backfill": None,
+                    "would_mark_expired": None,
+                    "unclassified_due_to_missing_columns": row_counts.get("salons", 0),
+                    "missing_columns": missing_0006,
+                }
             else:
-                backfill_count = int(
+                eligible_end_date = int(
                     conn.execute(
                         text(
-                            'SELECT COUNT(*) FROM "salons" '
-                            'WHERE "trial_started_at" IS NULL OR "subscription_status" IS NULL'
+                            "SELECT COUNT(*) FROM \"salons\" "
+                            "WHERE LOWER(COALESCE(\"subscription_status\", '')) = 'trial' "
+                            "AND \"trial_ends_at\" IS NULL AND \"trial_started_at\" IS NOT NULL"
                         )
                     ).scalar()
                     or 0
                 )
-                info["salons_trial_backfill_rows"] = backfill_count
+                would_expire = int(
+                    conn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM \"salons\" "
+                            "WHERE LOWER(COALESCE(\"subscription_status\", '')) = 'trial' "
+                            "AND \"trial_ends_at\" IS NULL AND \"trial_started_at\" IS NULL"
+                        )
+                    ).scalar()
+                    or 0
+                )
+                info["salons_trial_backfill_impact"] = {
+                    "eligible_for_end_date_backfill": eligible_end_date,
+                    "would_mark_expired": would_expire,
+                    "unclassified_due_to_missing_columns": 0,
+                    "missing_columns": [],
+                }
 
         # Run ORM vs DB structural audit (never raises UndefinedColumn)
         audit = inspect_orm_vs_db(conn, metadata)
