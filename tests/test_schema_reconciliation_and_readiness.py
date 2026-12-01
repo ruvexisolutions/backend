@@ -238,15 +238,15 @@ def test_live_postgresql_v3_all_scenarios():
         ))
         conn.execute(text(
             "CREATE TABLE users (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL REFERENCES salons(id), "
-            "name VARCHAR(255), email VARCHAR(255), password_hash VARCHAR(255), role VARCHAR(32))"
+            "name VARCHAR(128), email VARCHAR(128), password_hash VARCHAR(255), role VARCHAR(32))"
         ))
         conn.execute(text(
             "CREATE TABLE invitations (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "email VARCHAR(255), role VARCHAR(32), token_hash VARCHAR(255))"
+            "email VARCHAR(128), role VARCHAR(32), token_hash VARCHAR(255))"
         ))
         conn.execute(text(
             "CREATE TABLE customers (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
-            "name VARCHAR(255), phone VARCHAR(32))"
+            "name VARCHAR(128), phone VARCHAR(32))"
         ))
         conn.execute(text(
             "CREATE TABLE invoices (id VARCHAR(64) PRIMARY KEY, salon_id VARCHAR(64) NOT NULL, "
