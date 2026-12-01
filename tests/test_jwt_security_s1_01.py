@@ -9,9 +9,11 @@ from app.core.models import UserModel, SalonModel
 from app.core.security import (
     SECRET_KEY,
     ALGORITHM,
+    DEFAULT_LEGACY_NO_ISS_SUNSET_UTC,
     create_access_token,
     decode_access_token,
     hash_password,
+    is_legacy_no_iss_allowed,
 )
 
 
@@ -578,3 +580,41 @@ def test_19_supabase_tokens_respect_session_revocation(client, seed_test_data, m
         algorithm=ALGORITHM,
     )
     assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new_supa_token}"}).status_code == 200
+
+
+def test_20_legacy_no_iss_december_7_2026_sunset_boundary(seed_test_data, monkeypatch):
+    """PRR-02: Deterministic verification of the 2026-12-07T00:00:00Z legacy JWT sunset."""
+    assert DEFAULT_LEGACY_NO_ISS_SUNSET_UTC == "2026-12-07T00:00:00Z"
+    monkeypatch.delenv("ALLOW_LEGACY_NO_ISS_TOKENS", raising=False)
+    monkeypatch.delenv("LEGACY_NO_ISS_SUNSET_UTC", raising=False)
+
+    before_sunset = datetime(2026, 12, 6, 23, 59, 59)
+    at_sunset = datetime(2026, 12, 7, 0, 0, 0)
+    after_sunset = datetime(2026, 12, 7, 0, 0, 1)
+
+    assert is_legacy_no_iss_allowed(now=before_sunset) is True
+    assert is_legacy_no_iss_allowed(now=at_sunset) is False
+    assert is_legacy_no_iss_allowed(now=after_sunset) is False
+
+    # Disabling ALLOW_LEGACY_NO_ISS_TOKENS immediately blocks legacy iss-less tokens
+    # while canonical tokens with iss="ruvexi-api" continue to work.
+    monkeypatch.setenv("ALLOW_LEGACY_NO_ISS_TOKENS", "false")
+    assert is_legacy_no_iss_allowed(now=before_sunset) is False
+
+    legacy_token = jwt.encode(
+        {
+            "sub": seed_test_data["mgr_a"].id,
+            "exp": datetime.utcnow() + timedelta(hours=1),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    assert decode_access_token(legacy_token) is None
+
+    canonical_token = create_access_token(
+        {
+            "sub": seed_test_data["mgr_a"].id,
+            "tv": seed_test_data["mgr_a"].token_version,
+        }
+    )
+    assert decode_access_token(canonical_token) is not None

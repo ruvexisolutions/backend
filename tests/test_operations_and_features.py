@@ -48,7 +48,7 @@ def test_invoice_refund_and_inventory_restock(client, seed_test_data):
     inv = inv_res.json()
     inv_id = inv["id"]
     grand_total = inv["grandTotal"]
-    assert grand_total == 5900.0  # 5000 + 18% GST (900)
+    assert grand_total == 5000.0  # S1-04 server-authoritative 0% GST model (2 x 2500)
 
     # Verify inventory was deducted from 15 to 13
     inv_items = client.get("/api/v1/inventory", headers=headers_mgr).json()

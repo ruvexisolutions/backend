@@ -66,13 +66,16 @@ router = APIRouter(prefix="/api/v1")
 UPI_VPA_REGEX = re.compile(r"^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$")
 
 def _resolve_upi(branch, salon) -> tuple:
-    """Returns (effective_vpa, effective_payee_name) using branch UPI first, falling back to salon."""
-    vpa = (branch.upi_id or "").strip() if branch else ""
-    payee = (branch.upi_payee_name or "").strip() if branch else ""
-    if not vpa:
-        vpa = (salon.upi_id or "").strip()
-        payee = payee or (salon.upi_payee_name or salon.name or "")
-    payee = payee or salon.name or ""
+    """Returns (effective_vpa, effective_payee_name) using branch UPI first, falling back to salon, respecting upi_enabled."""
+    if branch and (branch.upi_id or "").strip():
+        if branch.upi_enabled is False:
+            return "", ""
+        payee = (branch.upi_payee_name or "").strip() or salon.name or ""
+        return (branch.upi_id or "").strip(), payee
+    if salon.upi_enabled is False:
+        return "", ""
+    vpa = (salon.upi_id or "").strip()
+    payee = (salon.upi_payee_name or salon.name or "")
     return vpa, payee
 
 

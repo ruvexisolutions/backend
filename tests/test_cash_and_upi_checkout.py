@@ -2,27 +2,33 @@ import pytest
 import urllib.parse
 from app.core.models import InvoiceModel, PaymentModel, CashRegisterShiftModel, ServiceModel
 
-def test_cash_checkout_exact_and_change_calculation(client, seed_test_data):
+def test_cash_checkout_exact_and_change_calculation(client, seed_test_data, db_session):
     headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
+    salon_a = seed_test_data["salon_a"]
+    db_session.add_all([
+        ServiceModel(id="srv_cash_1", salon_id=salon_a.id, name="Hair Spa", category="Hair", price=1000.0, duration_minutes=60, is_active=True),
+        ServiceModel(id="srv_cash_2", salon_id=salon_a.id, name="Balayage Gloss", category="Hair", price=2000.0, duration_minutes=90, is_active=True),
+    ])
+    db_session.commit()
 
-    # 1. Exact Cash Payment
+    # 1. Exact Cash Payment (server-authoritative 0% GST model)
     exact_res = client.post(
         "/api/v1/invoices",
         headers=headers_rec,
         json={
             "customerName": "Deepika Padukone",
-            "items": [{"name": "Hair Spa", "price": 1000.0, "quantity": 1}],
+            "items": [{"id": "srv_cash_1", "name": "Hair Spa", "price": 1000.0, "quantity": 1}],
             "discountPercent": 0.0,
-            "taxPercent": 5.0, # Total: 1050.00
+            "taxPercent": 0.0,
             "paymentMethod": "CASH",
-            "amountReceived": 1050.0,
+            "amountReceived": 1000.0,
         }
     )
     assert exact_res.status_code == 200
     inv = exact_res.json()
     assert inv["status"] == "paid"
-    assert inv["grandTotal"] == 1050.0
-    assert inv["amountReceived"] == 1050.0
+    assert inv["grandTotal"] == 1000.0
+    assert inv["amountReceived"] == 1000.0
     assert inv["changeGiven"] == 0.0
     assert "BC-TXN-CASH" in inv["paymentReference"]
 
@@ -32,19 +38,19 @@ def test_cash_checkout_exact_and_change_calculation(client, seed_test_data):
         headers=headers_rec,
         json={
             "customerName": "Priyanka Chopra",
-            "items": [{"name": "Balayage Gloss", "price": 2000.0, "quantity": 1}],
+            "items": [{"id": "srv_cash_2", "name": "Balayage Gloss", "price": 2000.0, "quantity": 1}],
             "discountPercent": 0.0,
-            "taxPercent": 5.0, # Total: 2100.00
+            "taxPercent": 0.0,
             "paymentMethod": "CASH",
-            "amountReceived": 2500.0, # Tendered 2500 -> Change: 400
+            "amountReceived": 2500.0, # Tendered 2500 -> Change: 500
         }
     )
     assert extra_res.status_code == 200
     inv_extra = extra_res.json()
     assert inv_extra["status"] == "paid"
-    assert inv_extra["grandTotal"] == 2100.0
+    assert inv_extra["grandTotal"] == 2000.0
     assert inv_extra["amountReceived"] == 2500.0
-    assert inv_extra["changeGiven"] == 400.0
+    assert inv_extra["changeGiven"] == 500.0
 
     # Verify audit payment records
     payments_res = client.get(f"/api/v1/invoices/{inv_extra['id']}/payments", headers=headers_rec)
@@ -52,9 +58,9 @@ def test_cash_checkout_exact_and_change_calculation(client, seed_test_data):
     payments = payments_res.json()
     assert len(payments) == 1
     assert payments[0]["method"] == "CASH"
-    assert payments[0]["amount"] == 2100.0
+    assert payments[0]["amount"] == 2000.0
     assert payments[0]["amountReceived"] == 2500.0
-    assert payments[0]["changeGiven"] == 400.0
+    assert payments[0]["changeGiven"] == 500.0
     assert payments[0]["status"] == "completed"
     assert payments[0]["verificationMethod"] == "manual_cash_counter"
 
@@ -235,7 +241,9 @@ def test_payment_settings_rbac_and_validation(client, seed_test_data):
     assert settings["paymentInstructions"] == "Scan with any UPI app. Front desk verifies counter payment."
 
 
-def test_disabled_upi_behaviour(client, seed_test_data):
+def test_disabled_upi_behaviour(client, db_session, seed_test_data):
+    db_session.add(ServiceModel(id="srv_quick_trim_test", salon_id=seed_test_data["salon_a"].id, name="Quick Trim", price=500.0))
+    db_session.commit()
     headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
     headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
 
