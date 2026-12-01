@@ -618,3 +618,39 @@ def test_20_legacy_no_iss_december_7_2026_sunset_boundary(seed_test_data, monkey
         }
     )
     assert decode_access_token(canonical_token) is not None
+
+
+def test_21_legacy_no_iss_request_level_auth_and_login_canonical_iss(client, seed_test_data, monkeypatch):
+    """PRR-02A: Request-level verification of legacy JWT cutoff and canonical iss issuance on login."""
+    mgr = seed_test_data["mgr_a"]
+
+    # Login always issues canonical JWT with iss="ruvexi-api"
+    login_res = client.post(
+        "/api/v1/auth/login",
+        json={"email": mgr.email, "password": "password123"},
+    )
+    assert login_res.status_code == 200
+    issued_token = login_res.json()["token"]
+    unverified_claims = jwt.get_unverified_claims(issued_token)
+    assert unverified_claims["iss"] == "ruvexi-api"
+
+    # Legacy iss-less token
+    legacy_token = jwt.encode(
+        {
+            "sub": mgr.id,
+            "tv": mgr.token_version,
+            "exp": datetime.utcnow() + timedelta(hours=1),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+
+    # Accepted on /auth/me when enabled and before sunset
+    monkeypatch.setenv("ALLOW_LEGACY_NO_ISS_TOKENS", "true")
+    monkeypatch.setenv("LEGACY_NO_ISS_SUNSET_UTC", "2099-01-01T00:00:00Z")
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_token}"}).status_code == 200
+
+    # Rejected on /auth/me when past sunset, while canonical login token still succeeds
+    monkeypatch.setenv("LEGACY_NO_ISS_SUNSET_UTC", "2020-01-01T00:00:00Z")
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_token}"}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {issued_token}"}).status_code == 200

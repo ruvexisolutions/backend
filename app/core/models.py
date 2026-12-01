@@ -1,7 +1,7 @@
 import json
 import uuid
 from typing import Optional, List, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import (
     Column,
     String,
@@ -44,7 +44,7 @@ class SalonModel(Base):
     review_count = Column(Integer, default=418)
     # Subscription & 7-Day Free Trial
     trial_started_at = Column(DateTime, default=datetime.utcnow)
-    trial_ends_at = Column(DateTime, nullable=True)
+    trial_ends_at = Column(DateTime, nullable=True, default=lambda: datetime.utcnow() + timedelta(days=7))
     subscription_status = Column(String(32), default="trial") # 'trial', 'active', 'expired', 'suspended'
     subscription_plan = Column(String(64), default="free_trial")
 
@@ -72,17 +72,25 @@ class SalonModel(Base):
     whatsapp_error_message = Column(Text, nullable=True)
     whatsapp_templates_status = Column(String(64), default="APPROVED (3 Active)")
 
-    def is_trial_active(self) -> bool:
+    def is_trial_active(self, now: Optional[datetime] = None) -> bool:
         if self.subscription_status == "active":
             return True
         if self.subscription_status == "trial" and self.trial_ends_at:
-            return datetime.utcnow() <= self.trial_ends_at
+            current = now or datetime.utcnow()
+            return current < self.trial_ends_at
         return False
 
-    def trial_days_left(self) -> int:
+    def trial_days_left(self, now: Optional[datetime] = None) -> int:
+        if self.subscription_status == "active":
+            return 0
+        if self.subscription_status != "trial":
+            return 0
         if not self.trial_ends_at:
             return 7
-        delta = self.trial_ends_at - datetime.utcnow()
+        current = now or datetime.utcnow()
+        if current >= self.trial_ends_at:
+            return 0
+        delta = self.trial_ends_at - current
         return max(0, delta.days)
 
     def to_dict(self):

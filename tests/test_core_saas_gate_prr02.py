@@ -1,10 +1,13 @@
-"""PRR-02 Core SaaS Regression Gate (independent of AI and Meta credentials)."""
+"""PRR-02 / PRR-02A Core SaaS Regression Gate (Active Trial, Expired Trial & Recovery, AI/Meta Disabled)."""
 
 from datetime import datetime, timedelta
+from unittest.mock import patch
+
+from app.core.models import SalonModel
 
 
-def test_core_saas_end_to_end_operations_without_ai_or_meta(client, seed_test_data, monkeypatch):
-    """Verify core salon SaaS workflows operate cleanly with AI_ENABLED=false and no Meta credentials."""
+def test_core_saas_state_a_active_trial_operations_without_ai_or_meta(client, seed_test_data, monkeypatch):
+    """State A — Active trial: permitted core SaaS flows work, paid-only features return 403, AI/Meta stay disabled."""
     monkeypatch.setenv("AI_ENABLED", "false")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -29,19 +32,22 @@ def test_core_saas_end_to_end_operations_without_ai_or_meta(client, seed_test_da
     # 2. Subscription / 7-day trial status
     sub_res = client.get("/api/v1/subscription/status", headers=headers)
     assert sub_res.status_code == 200
-    assert sub_res.json()["status"] in ("trial", "trialing", "active")
+    sub_json = sub_res.json()
+    assert sub_json["status"] == "trial"
+    assert sub_json["isTrialActive"] is True
+    assert sub_json["features"]["receptionist_pos"] is True
+    assert sub_json["features"]["branch_management"] is False
 
-    # 3. Branch create & list
-    branch_res = client.post(
-        "/api/v1/branches",
-        headers=headers,
-        json={"name": "PRR02 Flagship", "city": "Mumbai", "phone": "9876543210"},
-    )
-    assert branch_res.status_code == 200
-    branch_id = branch_res.json()["id"]
+    # 3. Trial-restricted paid features are rejected with 403
+    assert client.post("/api/v1/branches", headers=headers, json={"name": "Blocked Branch"}).status_code == 403
+    assert client.put("/api/v1/salon", headers=headers, json={"gstin": "27XXXXX0000X1Z1"}).status_code == 403
+    assert client.post("/api/v1/whatsapp/embedded-signup", headers=headers, json={"code": "x"}).status_code == 403
+
+    # Existing primary branch is readable
     branches_list = client.get("/api/v1/branches", headers=headers)
     assert branches_list.status_code == 200
-    assert any(b["id"] == branch_id for b in branches_list.json())
+    assert len(branches_list.json()) >= 1
+    branch_id = branches_list.json()[0]["id"]
 
     # 4. Staff create & list
     staff_res = client.post(
@@ -155,6 +161,50 @@ def test_core_saas_end_to_end_operations_without_ai_or_meta(client, seed_test_da
     assert refund_res.status_code == 200
     inv_restocked = client.get("/api/v1/inventory", headers=headers).json()
     assert next(i for i in inv_restocked if i["id"] == prod_id)["currentStock"] == 10
+
+
+def test_core_saas_state_b_expired_trial_locks_and_recovery(client, db_session, seed_test_data):
+    """State B — Expired trial: auth/status/payment stay open, operational routes return 402, verified payment restores access."""
+    salon_a = seed_test_data["salon_a"]
+    mgr_a = seed_test_data["mgr_a"]
+    headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+    headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
+
+    salon_db = db_session.query(SalonModel).filter(SalonModel.id == salon_a.id).first()
+    salon_db.subscription_status = "trial"
+    salon_db.trial_ends_at = datetime.utcnow() - timedelta(hours=2)
+    db_session.commit()
+
+    # Auth & subscription status remain accessible
+    assert client.post("/api/v1/auth/login", json={"email": mgr_a.email, "password": "password123"}).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=headers_mgr).status_code == 200
+    sub_res = client.get("/api/v1/subscription/status", headers=headers_mgr)
+    assert sub_res.status_code == 200
+    assert sub_res.json()["status"] == "expired"
+    assert sub_res.json()["isTrialActive"] is False
+    assert all(v is False for v in sub_res.json()["features"].values())
+
+    # Operational routes return HTTP 402
+    assert client.post("/api/v1/customers", headers=headers_rec, json={"name": "Blocked", "phone": "+919000011111"}).status_code == 402
+    assert client.post("/api/v1/invoices", headers=headers_rec, json={"customerName": "Blocked", "items": []}).status_code == 402
+    assert client.post("/api/v1/branches", headers=headers_mgr, json={"name": "Blocked Branch"}).status_code == 402
+
+    # Verified payment recovery remains accessible and restores operational + paid access
+    with patch("app.api.v1.router.razorpay_service.verify_payment_signature", return_value=True):
+        verify_res = client.post(
+            "/api/v1/subscription/verify-payment",
+            headers=headers_mgr,
+            json={
+                "razorpay_order_id": "order_prr02a",
+                "razorpay_payment_id": "pay_prr02a",
+                "razorpay_signature": "sig_prr02a",
+                "plan": "pro",
+            },
+        )
+    assert verify_res.status_code == 200
+
+    assert client.post("/api/v1/customers", headers=headers_rec, json={"name": "Recovered", "phone": "+919000011111"}).status_code == 200
+    assert client.post("/api/v1/branches", headers=headers_mgr, json={"name": "Recovered Branch"}).status_code == 200
 
 
 def test_core_saas_tenant_isolation_and_fail_closed_unconfigured_integrations(client, seed_test_data, monkeypatch):

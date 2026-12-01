@@ -1,24 +1,67 @@
-import pytest
+"""PRR-02A: Server-Side Subscription Entitlement Enforcement & 7-Day Trial Integrity Tests."""
 
 from datetime import datetime, timedelta
+from unittest.mock import patch
+
 from app.core.models import SalonModel, UserModel
 from app.core.security import create_access_token, hash_password
 
 
-def test_seven_day_trial_restrictions_and_upgrade(client, seed_test_data, db_session):
+def _create_separate_master_admin(db_session):
+    """Creates a dedicated platform MASTER_ADMIN in a separate platform salon (never sharing tenant salon_a)."""
+    platform_salon = SalonModel(
+        id="sln_platform_admin",
+        name="Ruvexi Platform Ops",
+        slug="ruvexi-platform-ops",
+        branch="HQ",
+        city="Bengaluru",
+        phone="+919900000001",
+        email="platform@ruvexi.com",
+        subscription_status="active",
+        subscription_plan="enterprise",
+    )
+    db_session.add(platform_salon)
+    admin = UserModel(
+        id="usr_platform_master",
+        salon_id=platform_salon.id,
+        name="Platform Master Admin",
+        email="platform@ruvexi.com",
+        phone="+919900000001",
+        role="MASTER_ADMIN",
+        password_hash=hash_password("AdminPass123!"),
+    )
+    db_session.add(admin)
+    db_session.commit()
+    token = create_access_token({"sub": admin.id, "tv": admin.token_version})
+    return admin, token
+
+
+def test_seven_day_trial_restrictions_and_master_admin_upgrade(client, db_session, seed_test_data):
+    """Active 7-day trial allows daily intake, blocks paid-only features with 403, and requires authorized upgrade."""
+    _, token_master = _create_separate_master_admin(db_session)
+    headers_master = {"Authorization": f"Bearer {token_master}"}
     headers_mgr_a = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
     headers_rec_a = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
     salon_a = seed_test_data["salon_a"]
 
-    # 1. Verify Salon A status reports active 7-day trial
+    # 1. Verify Salon A status reports active trial and accurate feature flags
     sub_res = client.get("/api/v1/subscription/status", headers=headers_mgr_a)
     assert sub_res.status_code == 200
     sub_data = sub_res.json()
     assert sub_data["status"] == "trial"
+    assert sub_data["plan"] == "free_trial"
     assert sub_data["isTrialActive"] is True
-    assert 0 <= sub_data["trialDaysLeft"] <= 7
+    assert sub_data["trialDaysLeft"] >= 0
+    assert sub_data["trialStartedAt"] is not None
+    assert sub_data["trialEndsAt"] is not None
+    assert sub_data["upgradeEligible"] is True
+    assert sub_data["features"]["receptionist_pos"] is True
+    assert sub_data["features"]["customer_crm"] is True
+    assert sub_data["features"]["branch_management"] is False
+    assert sub_data["features"]["gst_tax_configuration"] is False
+    assert sub_data["features"]["whatsapp_custom_integration"] is False
 
-    # 2. Receptionist daily intake works during trial
+    # 2. Receptionist daily intake works during active trial
     cust_res = client.post(
         "/api/v1/customers",
         headers=headers_rec_a,
@@ -26,43 +69,108 @@ def test_seven_day_trial_restrictions_and_upgrade(client, seed_test_data, db_ses
     )
     assert cust_res.status_code == 200
 
-    # 3. Non-master-admin roles cannot self-upgrade subscription without verification (403)
-    for hdrs in (headers_mgr_a, headers_rec_a):
-        self_up = client.post(
-            "/api/v1/subscription/upgrade",
-            headers=hdrs,
-            json={"plan": "pro", "salonId": salon_a.id},
-        )
-        assert self_up.status_code == 403
-
-    # 4. Authorized MASTER_ADMIN upgrades Salon A to Pro Plan
-    admin = UserModel(
-        id="usr_sub_master", salon_id=salon_a.id, name="Master Admin",
-        email="master@ruvexi.test", role="MASTER_ADMIN",
-        password_hash=hash_password("Pass123!"), is_active=True, token_version=1,
+    # 3. Trial-restricted operations return HTTP 403 during active trial:
+    # 3a. Multi-branch creation
+    branch_res = client.post(
+        "/api/v1/branches",
+        headers=headers_mgr_a,
+        json={"name": "Second Branch"},
     )
-    db_session.add(admin)
-    db_session.commit()
-    admin_tok = create_access_token({"sub": admin.id, "salon_id": salon_a.id, "role": "MASTER_ADMIN", "token_version": 1})
+    assert branch_res.status_code == 403
+    assert "locked during the 7-day free trial" in branch_res.json()["detail"].lower()
 
+    # 3b. GSTIN tax customization
+    gst_res = client.put(
+        "/api/v1/salon",
+        headers=headers_mgr_a,
+        json={"gstin": "27XXXXX0000X1Z1"},
+    )
+    assert gst_res.status_code == 403
+    assert "locked during the 7-day trial" in gst_res.json()["detail"].lower()
+
+    # 3c. WhatsApp API credential connection
+    wa_res = client.post(
+        "/api/v1/whatsapp/embedded-signup",
+        headers=headers_mgr_a,
+        json={"code": "auth_code_xyz"},
+    )
+    assert wa_res.status_code == 403
+    assert "requires an active subscription" in wa_res.json()["detail"].lower()
+
+    # 4. Manager cannot self-activate via /subscription/upgrade or invalid payment signature
+    self_up = client.post(
+        "/api/v1/subscription/upgrade",
+        headers=headers_mgr_a,
+        json={"salonId": salon_a.id, "plan": "pro"},
+    )
+    assert self_up.status_code == 403
+
+    bad_pay = client.post(
+        "/api/v1/subscription/verify-payment",
+        headers=headers_mgr_a,
+        json={
+            "razorpay_order_id": "order_fake",
+            "razorpay_payment_id": "pay_fake",
+            "razorpay_signature": "invalid_sig",
+            "plan": "pro",
+        },
+    )
+    assert bad_pay.status_code == 400
+
+    # 5. Master Admin /auth/me or /subscription/status does NOT implicitly mutate salon_a
+    assert client.get("/api/v1/auth/me", headers=headers_master).status_code == 200
+    db_session.refresh(salon_a)
+    assert salon_a.subscription_status == "trial"
+
+    # 6. Authorized Master Admin upgrades Salon A to Pro Plan (idempotent)
     upgrade_res = client.post(
         "/api/v1/subscription/upgrade",
-        headers={"Authorization": f"Bearer {admin_tok}"},
-        json={"plan": "pro", "salonId": salon_a.id},
+        headers=headers_master,
+        json={"salonId": salon_a.id, "plan": "pro"},
     )
     assert upgrade_res.status_code == 200
     assert upgrade_res.json()["success"] is True
 
-    after_res = client.get("/api/v1/subscription/status", headers=headers_mgr_a)
-    assert after_res.status_code == 200
-    assert after_res.json()["status"] == "active"
-    assert after_res.json()["plan"] == "pro"
+    # Repeated upgrade is idempotent
+    repeat_res = client.post(
+        "/api/v1/subscription/upgrade",
+        headers=headers_master,
+        json={"salonId": salon_a.id, "plan": "pro"},
+    )
+    assert repeat_res.status_code == 200
+    db_session.refresh(salon_a)
+    assert salon_a.subscription_status == "active"
+    assert salon_a.subscription_plan == "pro"
+    assert salon_a.trial_ends_at is None
+
+    # 7. After upgrade, branch creation and GSTIN configuration succeed and status reflects all features enabled
+    post_status = client.get("/api/v1/subscription/status", headers=headers_mgr_a).json()
+    assert post_status["status"] == "active"
+    assert post_status["upgradeEligible"] is False
+    assert all(post_status["features"].values())
+
+    post_upgrade_branch = client.post(
+        "/api/v1/branches",
+        headers=headers_mgr_a,
+        json={"name": "Second Branch Studio", "city": "Mumbai", "chairs": 6},
+    )
+    assert post_upgrade_branch.status_code == 200
+    assert post_upgrade_branch.json()["name"] == "Second Branch Studio"
+
+    post_upgrade_gst = client.put(
+        "/api/v1/salon",
+        headers=headers_mgr_a,
+        json={"gstin": "27XXXXX0000X1Z1"},
+    )
+    assert post_upgrade_gst.status_code == 200
 
 
-def test_expired_trial_locking_and_upgrade_recovery(client, seed_test_data, db_session):
-    """When 7-day trial expires, server-side status reports expired and only MASTER_ADMIN upgrade activates."""
+def test_expired_trial_locking_and_payment_recovery(client, seed_test_data, db_session):
+    """When 7-day trial expires, operational APIs return HTTP 402 while auth/status/payment stay open."""
     salon_a = seed_test_data["salon_a"]
+    mgr_a = seed_test_data["mgr_a"]
     headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+    headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
 
     # 1. Expire the trial on Salon A
     salon_db = db_session.query(SalonModel).filter(SalonModel.id == salon_a.id).first()
@@ -70,39 +178,113 @@ def test_expired_trial_locking_and_upgrade_recovery(client, seed_test_data, db_s
     salon_db.subscription_status = "trial"
     db_session.commit()
 
-    # 2. Server-authoritative status reports expired trial (cannot be spoofed by client)
+    # 2. Login, /auth/me, and /subscription/status remain accessible
+    login_res = client.post(
+        "/api/v1/auth/login",
+        json={"email": mgr_a.email, "password": "password123"},
+    )
+    assert login_res.status_code == 200
+    assert client.get("/api/v1/auth/me", headers=headers_mgr).status_code == 200
+
     status_res = client.get("/api/v1/subscription/status", headers=headers_mgr)
     assert status_res.status_code == 200
-    assert status_res.json()["isTrialActive"] is False
-    assert status_res.json()["trialDaysLeft"] == 0
+    status_data = status_res.json()
+    assert status_data["status"] == "expired"
+    assert status_data["isTrialActive"] is False
+    assert status_data["trialDaysLeft"] == 0
+    assert status_data["upgradeEligible"] is True
+    assert all(v is False for v in status_data["features"].values())
 
-    # 3. Manager cannot self-upgrade expired trial without admin/payment verification (403)
-    self_up = client.post(
-        "/api/v1/subscription/upgrade",
-        headers=headers_mgr,
-        json={"plan": "pro", "salonId": salon_a.id},
+    # 3. Operational endpoints locked with HTTP 402 Payment Required
+    res_cust = client.post(
+        "/api/v1/customers",
+        headers=headers_rec,
+        json={"name": "Blocked Guest", "phone": "+919800099999"},
     )
-    assert self_up.status_code == 403
+    assert res_cust.status_code == 402
+    assert "trial has expired" in res_cust.json()["detail"].lower()
 
-    # 4. MASTER_ADMIN activates subscription & repeated upgrade stays idempotent
-    admin = UserModel(
-        id="usr_sub_master_2", salon_id=salon_a.id, name="Master Admin",
-        email="master2@ruvexi.test", role="MASTER_ADMIN",
-        password_hash=hash_password("Pass123!"), is_active=True, token_version=1,
+    res_inv = client.post(
+        "/api/v1/invoices",
+        headers=headers_rec,
+        json={"customerName": "Guest", "items": []},
     )
-    db_session.add(admin)
-    db_session.commit()
-    admin_tok = create_access_token({"sub": admin.id, "salon_id": salon_a.id, "role": "MASTER_ADMIN", "token_version": 1})
+    assert res_inv.status_code == 402
 
-    for _ in range(2):
-        up = client.post(
-            "/api/v1/subscription/upgrade",
-            headers={"Authorization": f"Bearer {admin_tok}"},
-            json={"plan": "pro", "salonId": salon_a.id},
+    res_appt = client.post(
+        "/api/v1/appointments",
+        headers=headers_rec,
+        json={"customerName": "Guest", "startTime": "11:00"},
+    )
+    assert res_appt.status_code == 402
+
+    res_rpt = client.get("/api/v1/reports/summary", headers=headers_mgr)
+    assert res_rpt.status_code == 402
+
+    # 4. Manager completes verified Razorpay payment recovery (controlled test double)
+    with patch("app.api.v1.router.razorpay_service.verify_payment_signature", return_value=True):
+        pay_res = client.post(
+            "/api/v1/subscription/verify-payment",
+            headers=headers_mgr,
+            json={
+                "razorpay_order_id": "order_test_123",
+                "razorpay_payment_id": "pay_test_123",
+                "razorpay_signature": "valid_test_sig",
+                "plan": "pro",
+            },
         )
-        assert up.status_code == 200
+    assert pay_res.status_code == 200
+    assert pay_res.json()["success"] is True
 
-    unlocked_status = client.get("/api/v1/subscription/status", headers=headers_mgr)
-    assert unlocked_status.status_code == 200
-    assert unlocked_status.json()["status"] == "active"
-    assert unlocked_status.json()["trialEndsAt"] is None
+    db_session.refresh(salon_db)
+    assert salon_db.subscription_status == "active"
+    assert salon_db.trial_ends_at is None
+
+    # 5. Operational endpoints are immediately unlocked
+    unlocked_cust = client.post(
+        "/api/v1/customers",
+        headers=headers_rec,
+        json={"name": "Unlocked Guest", "phone": "+919800099999"},
+    )
+    assert unlocked_cust.status_code == 200
+    assert unlocked_cust.json()["name"] == "Unlocked Guest"
+
+
+def test_trial_expiry_utc_boundaries_controlled_clock(client, seed_test_data, db_session, monkeypatch):
+    """Verify deterministic UTC expiry boundaries: -1s (active), exact (expired), +1s (expired)."""
+    salon_a = seed_test_data["salon_a"]
+    headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+    headers_rec = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
+
+    fixed_expiry = datetime(2026, 6, 15, 12, 0, 0)
+    salon_db = db_session.query(SalonModel).filter(SalonModel.id == salon_a.id).first()
+    salon_db.subscription_status = "trial"
+    salon_db.trial_ends_at = fixed_expiry
+    db_session.commit()
+
+    # 1 second before expiry -> active
+    monkeypatch.setattr("app.api.v1.router._utc_now", lambda: fixed_expiry - timedelta(seconds=1))
+    assert client.get("/api/v1/subscription/status", headers=headers_mgr).json()["isTrialActive"] is True
+    assert client.post(
+        "/api/v1/customers",
+        headers=headers_rec,
+        json={"name": "Boundary Before", "phone": "+919811100001"},
+    ).status_code == 200
+
+    # Exactly at expiry -> expired (402)
+    monkeypatch.setattr("app.api.v1.router._utc_now", lambda: fixed_expiry)
+    assert client.get("/api/v1/subscription/status", headers=headers_mgr).json()["isTrialActive"] is False
+    assert client.post(
+        "/api/v1/customers",
+        headers=headers_rec,
+        json={"name": "Boundary Exact", "phone": "+919811100002"},
+    ).status_code == 402
+
+    # 1 second after expiry -> expired (402)
+    monkeypatch.setattr("app.api.v1.router._utc_now", lambda: fixed_expiry + timedelta(seconds=1))
+    assert client.get("/api/v1/subscription/status", headers=headers_mgr).json()["isTrialActive"] is False
+    assert client.post(
+        "/api/v1/customers",
+        headers=headers_rec,
+        json={"name": "Boundary After", "phone": "+919811100003"},
+    ).status_code == 402

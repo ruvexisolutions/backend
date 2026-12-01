@@ -303,3 +303,35 @@ def test_cross_tenant_payment_isolation(client, db_session, seed_test_data):
         headers=headers_mgr_b
     )
     assert cross_get.status_code == 404
+
+
+def test_upi_branch_and_salon_resolution_matrix(client, db_session, seed_test_data):
+    """PRR-02A: Verify all 6 _resolve_upi() branch/salon combinations; branch upi_enabled=False suppresses UPI entirely."""
+    from types import SimpleNamespace
+    from app.api.v1.router import _resolve_upi
+
+    # 1. Salon UPI enabled
+    salon_on = SimpleNamespace(name="Atelier", upi_enabled=True, upi_id="salon@icici", upi_payee_name="Atelier Salon")
+    assert _resolve_upi(None, salon_on) == ("salon@icici", "Atelier Salon")
+
+    # 2. Salon UPI disabled while a salon UPI ID remains stored
+    salon_off = SimpleNamespace(name="Atelier", upi_enabled=False, upi_id="salon@icici", upi_payee_name="Atelier Salon")
+    assert _resolve_upi(None, salon_off) == ("", "")
+
+    # 3. Branch UPI enabled with its own UPI ID
+    branch_on = SimpleNamespace(upi_enabled=True, upi_id="branch@hdfcbank", upi_payee_name="Bandra Branch")
+    assert _resolve_upi(branch_on, salon_on) == ("branch@hdfcbank", "Bandra Branch")
+
+    # 4. Branch UPI disabled with its own UPI ID still stored -> suppressed
+    branch_off_own = SimpleNamespace(upi_enabled=False, upi_id="branch@hdfcbank", upi_payee_name="Bandra Branch")
+    assert _resolve_upi(branch_off_own, salon_on) == ("", "")
+
+    # 5. Branch UPI disabled with NO branch UPI ID while salon UPI is configured
+    #    (BranchModel.upi_enabled defaults to False on creation, so branches without their own UPI ID inherit salon UPI)
+    branch_off_empty = SimpleNamespace(upi_enabled=False, upi_id=None, upi_payee_name=None)
+    assert _resolve_upi(branch_off_empty, salon_on) == ("salon@icici", "Atelier Salon")
+
+    # 6. No UPI configured
+    salon_empty = SimpleNamespace(name="Atelier", upi_enabled=True, upi_id=None, upi_payee_name=None)
+    branch_empty = SimpleNamespace(upi_enabled=True, upi_id="", upi_payee_name=None)
+    assert _resolve_upi(branch_empty, salon_empty) == ("", "")

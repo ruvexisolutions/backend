@@ -75,6 +75,8 @@ def _resolve_upi(branch, salon) -> tuple:
     if salon.upi_enabled is False:
         return "", ""
     vpa = (salon.upi_id or "").strip()
+    if not vpa:
+        return "", ""
     payee = (salon.upi_payee_name or salon.name or "")
     return vpa, payee
 
@@ -364,36 +366,71 @@ def get_auth_context(
 
     return user, salon
 
+def _utc_now() -> datetime:
+    """Central UTC clock helper (overrideable in deterministic tests)."""
+    return datetime.utcnow()
+
+
+def is_salon_operationally_entitled(salon: SalonModel, now: Optional[datetime] = None) -> bool:
+    """Returns True when the salon has an active paid subscription or an unexpired 7-day trial."""
+    status_val = (salon.subscription_status or "").strip().lower()
+    if status_val == "active":
+        return True
+    if status_val == "trial":
+        return salon.is_trial_active(now=now or _utc_now())
+    return False
+
+
+def compute_salon_feature_flags(salon: SalonModel, now: Optional[datetime] = None) -> Dict[str, bool]:
+    """Computes effective server-side feature availability based on subscription state."""
+    current = now or _utc_now()
+    entitled = is_salon_operationally_entitled(salon, now=current)
+    is_paid = (salon.subscription_status or "").strip().lower() == "active"
+    return {
+        "receptionist_pos": entitled,
+        "appointments": entitled,
+        "customer_crm": entitled,
+        "branch_management": is_paid,
+        "gst_tax_configuration": is_paid,
+        "whatsapp_custom_integration": is_paid,
+        "advanced_financial_reports": entitled,
+    }
+
+
 def get_current_user_and_salon(
     request: Request,
     db: Session = Depends(get_db)
 ) -> tuple[UserModel, SalonModel]:
-    """Strict dependency requiring authenticated user and active salon."""
+    """Strict dependency requiring authenticated user and active salon (without implicit billing mutations)."""
     user, salon = get_auth_context(request, db)
     if not user or not salon:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication token required. Please sign in to your Ruvexi workspace."
         )
-
-    user_email = (user.email or "").strip().lower()
-    salon_email = (salon.email or "").strip().lower()
-
-    # Automatically grant active Pro subscription & Master Admin to platform admins configured via env
-    if is_master_admin_user(user):
-        if salon.subscription_status != "active" or salon.subscription_plan != "pro":
-            salon.subscription_status = "active"
-            salon.subscription_plan = "pro"
-            salon.trial_ends_at = None
-            try:
-                db.commit()
-                db.refresh(salon)
-            except Exception:
-                db.rollback()
-        return user, salon
-
-    # Subscription / 7-day trial lock disabled for now (all workspaces unlocked)
     return user, salon
+
+
+def require_trial_or_active_subscription(
+    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon)
+) -> tuple[UserModel, SalonModel]:
+    """Enforces that the salon has an active paid plan or an unexpired 7-day trial."""
+    user, salon = context
+    if is_master_admin_user(user):
+        return user, salon
+    status_val = (salon.subscription_status or "").strip().lower()
+    if status_val == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Workspace subscription is suspended. Please contact support or upgrade your plan."
+        )
+    if not is_salon_operationally_entitled(salon, now=_utc_now()):
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Your 7-day free trial has expired. Please upgrade to a paid Ruvexi plan to continue."
+        )
+    return user, salon
+
 
 def require_salon_manager(
     context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon)
@@ -407,6 +444,53 @@ def require_salon_manager(
             detail="Access restricted: This action requires Salon Manager authorization."
         )
     return user, salon
+
+
+def require_operational_manager(
+    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager)
+) -> tuple[UserModel, SalonModel]:
+    """Enforces both SALON_MANAGER role and active trial or paid subscription."""
+    return require_trial_or_active_subscription(context)
+
+
+def require_active_subscription(
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
+) -> tuple[UserModel, SalonModel]:
+    """Enforces an active paid subscription (Pro or Enterprise); rejects trial accounts with HTTP 403."""
+    user, salon = context
+    if is_master_admin_user(user):
+        return user, salon
+    if (salon.subscription_status or "").strip().lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This feature is locked during the 7-day free trial and requires an active paid subscription. Upgrade to Pro."
+        )
+    return user, salon
+
+
+def require_paid_manager(
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager)
+) -> tuple[UserModel, SalonModel]:
+    """Enforces SALON_MANAGER role, unexpired trial/paid status (402), and active paid plan (403 on trial)."""
+    return require_active_subscription(context)
+
+
+def require_feature_access(feature_key: str):
+    """Dependency factory enforcing entitlement for a specific server-side feature flag."""
+    def _dependency(
+        context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
+    ) -> tuple[UserModel, SalonModel]:
+        user, salon = context
+        if is_master_admin_user(user):
+            return user, salon
+        flags = compute_salon_feature_flags(salon, now=_utc_now())
+        if not flags.get(feature_key, False):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Feature '{feature_key}' is locked during the 7-day free trial. Upgrade to Pro."
+            )
+        return user, salon
+    return _dependency
 
 
 def is_master_admin_user(user: Optional[UserModel]) -> bool:
@@ -1777,41 +1861,26 @@ def accept_receptionist_invitation(
 @router.get("/subscription/status", tags=["Subscription"])
 def get_subscription_status(
     context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
-    db: Session = Depends(get_db)
 ):
-    """Returns trial countdown and feature eligibility for the active salon."""
-    user, salon = context
-
-    if is_master_admin_user(user):
-        if salon.subscription_status != "active" or salon.subscription_plan != "pro":
-            salon.subscription_status = "active"
-            salon.subscription_plan = "pro"
-            salon.trial_ends_at = None
-            try:
-                db.commit()
-                db.refresh(salon)
-            except Exception:
-                db.rollback()
+    """Returns server-authoritative trial countdown and effective feature eligibility for the active salon."""
+    _, salon = context
+    now = _utc_now()
+    trial_active = salon.is_trial_active(now=now)
+    raw_status = (salon.subscription_status or "trial").strip().lower()
+    effective_status = "expired" if (raw_status == "trial" and not trial_active) else raw_status
 
     return {
-        "status": salon.subscription_status or "trial",
+        "status": effective_status,
         "plan": salon.subscription_plan or "free_trial",
-        "isTrialActive": salon.is_trial_active(),
-        "trialDaysLeft": salon.trial_days_left(),
+        "isTrialActive": trial_active,
+        "trialDaysLeft": salon.trial_days_left(now=now),
         "trialStartedAt": salon.trial_started_at.isoformat() if salon.trial_started_at else None,
         "trialEndsAt": salon.trial_ends_at.isoformat() if salon.trial_ends_at else None,
+        "upgradeEligible": raw_status != "active",
         "razorpayConfigured": razorpay_service.is_configured,
         "conciergeWhatsapp": os.getenv("PLATFORM_WHATSAPP_NUMBER", ""),
         "conciergeUpiId": os.getenv("PLATFORM_UPI_ID", ""),
-        "features": {
-            "receptionist_pos": True,
-            "appointments": True,
-            "customer_crm": True,
-            "branch_management": True,
-            "gst_tax_configuration": True,
-            "whatsapp_custom_integration": True,
-            "advanced_financial_reports": True,
-        }
+        "features": compute_salon_feature_flags(salon, now=now),
     }
 
 
@@ -1934,12 +2003,19 @@ def get_salon(
 @router.put("/salon", tags=["Salon"])
 def update_salon(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
 
-    # Remove GST restrictions
+    # Enforce 7-day trial restriction on GSTIN / tax customization
+    is_paid = (salon.subscription_status or "").strip().lower() == "active" or is_master_admin_user(user)
+    if not is_paid and ("gstin" in data or "autoGst" in data):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="GSTIN and tax customization is locked during the 7-day trial. Upgrade to Pro."
+        )
+
     if "name" in data: salon.name = data["name"]
     if "branch" in data: salon.branch = data["branch"]
     if "city" in data: salon.city = data["city"]
@@ -2006,7 +2082,7 @@ def update_salon(
 # ============================================================================
 @router.get("/branches", tags=["Branches"])
 def get_branches(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2060,7 +2136,7 @@ def get_branches(
 @router.post("/branches", tags=["Branches"])
 def create_branch(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_paid_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2098,7 +2174,7 @@ def create_branch(
 def update_branch(
     branch_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_paid_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2142,7 +2218,7 @@ def update_branch(
 @router.delete("/branches/{branch_id}", tags=["Branches"])
 def delete_branch(
     branch_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_paid_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2163,7 +2239,7 @@ def delete_branch(
 @router.get("/customers", tags=["Customers"])
 def get_customers(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2181,7 +2257,7 @@ def get_customers(
 @router.post("/customers", tags=["Customers"])
 def create_customer(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2247,7 +2323,7 @@ def create_customer(
 
 @router.get("/customers/export", tags=["Customers"])
 def export_customers(
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Exports all salon client profiles as CSV format for reporting or backup."""
@@ -2276,7 +2352,7 @@ def export_customers(
 @router.post("/customers/import", tags=["Customers"])
 def import_customers(
     payload: Any = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Bulk imports client profiles with phone duplicate detection and optional merge strategy."""
@@ -2363,7 +2439,7 @@ def import_customers(
 @router.get("/customers/{customer_id}", tags=["Customers"])
 def get_customer_by_id(
     customer_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2381,7 +2457,7 @@ def get_customer_by_id(
 def update_customer(
     customer_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2450,7 +2526,7 @@ def topup_customer_wallet(
     customer_id: str,
     request: Request,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Adds prepaid credit / top-up to customer wallet balance (Manager only, idempotent & atomic)."""
@@ -2546,7 +2622,7 @@ def topup_customer_wallet(
 @router.delete("/customers/{customer_id}", tags=["Customers"])
 def delete_customer(
     customer_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2642,7 +2718,7 @@ def remove_services_endpoint(
 @router.get("/services", tags=["Services"])
 def get_services(
     branch_id: Optional[str] = None,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2653,7 +2729,7 @@ def get_services(
 @router.post("/services", tags=["Services"])
 def create_service(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2689,7 +2765,7 @@ def create_service(
 def update_service(
     service_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2733,7 +2809,7 @@ def update_service(
 @router.delete("/services/{service_id}", tags=["Services"])
 def delete_service(
     service_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2754,7 +2830,7 @@ def delete_service(
 @router.get("/staff", tags=["Staff"])
 def get_staff(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2767,7 +2843,7 @@ def get_staff(
 @router.post("/staff", tags=["Staff"])
 def create_staff(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2801,7 +2877,7 @@ def create_staff(
 def update_staff(
     staff_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2847,7 +2923,7 @@ def update_staff(
 @router.post("/staff/{staff_id}/toggle-clock", tags=["Staff"])
 def toggle_clock(
     staff_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2872,7 +2948,7 @@ def toggle_clock(
 @router.delete("/staff/{staff_id}", tags=["Staff"])
 def delete_staff(
     staff_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2903,7 +2979,7 @@ def delete_staff(
 # ============================================================================
 @router.get("/inventory", tags=["Inventory"])
 def get_inventory(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -2914,7 +2990,7 @@ def get_inventory(
 @router.post("/inventory", tags=["Inventory"])
 def create_inventory(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2955,7 +3031,7 @@ def create_inventory(
 def update_inventory(
     item_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -2986,7 +3062,7 @@ def update_inventory(
 def adjust_stock(
     item_id: str,
     payload: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3023,7 +3099,7 @@ def adjust_stock(
 @router.delete("/inventory/{item_id}", tags=["Inventory"])
 def delete_inventory(
     item_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -3043,7 +3119,7 @@ def delete_inventory(
 # ============================================================================
 @router.get("/appointments", tags=["Appointments"])
 def get_appointments(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3093,7 +3169,7 @@ def get_appointments(
 @router.post("/appointments", tags=["Appointments"])
 def create_appointment(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3221,7 +3297,7 @@ def create_appointment(
 def update_appointment(
     appointment_id: str,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Full appointment reschedule & details update."""
@@ -3257,7 +3333,7 @@ def update_appointment(
 def update_appointment_status(
     appointment_id: str,
     payload: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3282,7 +3358,7 @@ def update_appointment_status(
 @router.delete("/appointments/{appointment_id}", tags=["Appointments"])
 def delete_appointment(
     appointment_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3304,7 +3380,7 @@ def delete_appointment(
 @router.get("/invoices", tags=["Invoices"])
 def get_invoices(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3318,7 +3394,7 @@ def get_invoices(
 @router.get("/invoices/{invoice_id}", tags=["Invoices"])
 def get_invoice_by_id(
     invoice_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
@@ -3336,7 +3412,7 @@ def get_invoice_by_id(
 def create_invoice(
     request: Request,
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -3981,7 +4057,7 @@ def refund_invoice(
     invoice_id: str,
     request: Request,
     payload: Dict[str, Any] = Body(default={}),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -4337,7 +4413,7 @@ def refund_invoice(
 @router.get("/payments/settings", tags=["Payments"])
 def get_payment_settings(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -4378,7 +4454,7 @@ def get_payment_settings(
 @router.put("/payments/settings", tags=["Payments"])
 def update_payment_settings(
     payload: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -4506,7 +4582,7 @@ def update_payment_settings(
 @router.post("/payments/generate-upi-qr", tags=["Payments"])
 def generate_upi_qr(
     payload: Dict[str, Any] = Body(default={}),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -4599,7 +4675,7 @@ def confirm_invoice_payment(
     invoice_id: str,
     payload: Dict[str, Any] = Body(default={}),
     request: Request = None,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -4939,7 +5015,7 @@ def confirm_invoice_payment(
 @router.get("/invoices/{invoice_id}/payments", tags=["Payments"])
 def get_invoice_payments(
     invoice_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -4970,7 +5046,7 @@ def get_invoice_payments(
 # ============================================================================
 @router.get("/followups", tags=["FollowUps"])
 def get_followups(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -4986,7 +5062,7 @@ def get_followups(
 @router.post("/followups", tags=["FollowUps"])
 def create_followup(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -5015,7 +5091,7 @@ def create_followup(
 @router.post("/followups/{followup_id}/sent", tags=["FollowUps"])
 def mark_followup_sent(
     followup_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -5036,7 +5112,7 @@ def mark_followup_sent(
 # ============================================================================
 @router.get("/feedbacks", tags=["Feedbacks"])
 def get_feedbacks(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -5052,7 +5128,7 @@ def get_feedbacks(
 @router.post("/feedbacks", tags=["Feedbacks"])
 def create_feedback(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     _, salon = context
@@ -5085,7 +5161,7 @@ def get_reports_summary(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     branch_id: Optional[str] = None,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -5409,7 +5485,7 @@ def _recalculate_shift_totals(db: Session, shift: CashRegisterShiftModel) -> Non
 @router.get("/register/current", tags=["Register"])
 def get_current_register_shift(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Returns the current open cash register shift and real-time sales balances."""
@@ -5439,7 +5515,7 @@ def get_current_register_shift(
 @router.post("/register/open", tags=["Register"])
 def open_register_shift(
     payload: Dict[str, Any] = Body(default={}),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Opens a new register shift with the starting cash float."""
@@ -5477,7 +5553,7 @@ def open_register_shift(
 @router.post("/register/close", tags=["Register"])
 def close_register_shift(
     payload: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Performs day-end cash register closing, calculates cash variance, and atomically locks shift."""
@@ -5548,7 +5624,7 @@ def close_register_shift(
 @router.get("/expenses", tags=["Expenses"])
 def get_expenses(
     branch_id: Optional[str] = Query(None),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Lists salon expenses ordered by date (Manager only)."""
@@ -5564,7 +5640,7 @@ def get_expenses(
 @router.post("/expenses", tags=["Expenses"])
 def create_expense(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Records a salon floor operational expense."""
@@ -5597,7 +5673,7 @@ def create_expense(
 @router.delete("/expenses/{expense_id}", tags=["Expenses"])
 def delete_expense(
     expense_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Deletes an expense record (Manager only)."""
@@ -5619,7 +5695,7 @@ def delete_expense(
 # ============================================================================
 @router.get("/inventory/ledger", tags=["Inventory"])
 def get_inventory_ledger(
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Returns the immutable stock ledger audit history."""
@@ -5640,7 +5716,7 @@ def get_inventory_ledger(
 @router.post("/payments/create-order", tags=["Payments"])
 def create_razorpay_order(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db),
 ):
     """Creates a Razorpay checkout order for salon POS or online booking (server-authoritative amount)."""
@@ -5671,7 +5747,7 @@ def create_razorpay_order(
 @router.post("/payments/create-payment-link", tags=["Payments"])
 def create_razorpay_payment_link(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon)
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
 ):
     """Creates a Razorpay payment link sent to client phone/WhatsApp."""
     _, salon = context
@@ -5695,7 +5771,7 @@ def create_razorpay_payment_link(
 @router.post("/payments/verify", tags=["Payments"])
 def verify_razorpay_payment(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -5812,7 +5888,7 @@ def verify_razorpay_payment(
 @router.post("/payments/create-auto-verify-qr", tags=["Payments"])
 def create_auto_verify_upi_qr(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
 ):
     """Creates a single-use gateway UPI QR (when Razorpay keys exist) for webhook-free status polling."""
     _, salon = context
@@ -5832,7 +5908,7 @@ def create_auto_verify_upi_qr(
 def poll_payment_status_without_webhook(
     reference_id: str,
     invoice_id: Optional[str] = None,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db),
 ):
     """
@@ -5960,7 +6036,7 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
 @router.get("/whatsapp/status", tags=["WhatsApp"])
 async def get_whatsapp_status(
     request: Request,
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -6020,7 +6096,7 @@ async def get_whatsapp_status(
 @router.post("/whatsapp/configure", tags=["WhatsApp"])
 async def configure_whatsapp_manual(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -6101,7 +6177,7 @@ async def configure_whatsapp_manual(
 @router.post("/whatsapp/test-connection", tags=["WhatsApp"])
 async def test_whatsapp_connection(
     data: Dict[str, Any] = Body(default={}),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """
@@ -6158,7 +6234,7 @@ async def test_whatsapp_connection(
 @router.post("/whatsapp/embedded-signup", tags=["WhatsApp"])
 async def handle_whatsapp_embedded_signup(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Official Meta Embedded Signup OAuth Callback for verified WhatsApp sender."""
@@ -6217,7 +6293,7 @@ async def handle_whatsapp_embedded_signup(
 @router.post("/whatsapp/disconnect", tags=["WhatsApp"])
 def disconnect_whatsapp(
     data: Dict[str, Any] = Body(default={}),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Disconnects the salon's custom WhatsApp sender and wipes credentials."""
@@ -6237,7 +6313,7 @@ def disconnect_whatsapp(
 
 @router.get("/whatsapp/messages", tags=["WhatsApp"])
 def get_whatsapp_messages(
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Returns recent outgoing WhatsApp messages and delivery statuses for this salon."""
@@ -6255,7 +6331,7 @@ def get_whatsapp_messages(
 @router.post("/whatsapp/send-bill", tags=["WhatsApp"])
 async def send_whatsapp_bill(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """
@@ -6362,7 +6438,7 @@ async def send_whatsapp_bill(
 @router.post("/whatsapp/send-reminder", tags=["WhatsApp"])
 async def send_whatsapp_appointment_reminder(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     """Sends appointment booking confirmation / reminder via WhatsApp from the salon's verified number."""
@@ -6432,7 +6508,7 @@ async def send_whatsapp_appointment_reminder(
 @router.post("/whatsapp/send-campaign", tags=["WhatsApp"])
 async def send_whatsapp_campaign(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
     """Sends CRM retention messages via WhatsApp Cloud API from the salon's verified number."""
@@ -6510,7 +6586,7 @@ def meta_webhook_verification(request: Request):
 @router.post("/ai/generate", tags=["AI"])
 def generate_ai_content(
     payload: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db),
 ):
     """
