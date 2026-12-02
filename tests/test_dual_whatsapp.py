@@ -62,14 +62,20 @@ def override_get_db():
         db.close()
 
 
-app.dependency_overrides[get_db] = override_get_db
-
-
 @pytest.fixture(autouse=True)
-def setup_db():
+def setup_db(monkeypatch):
+    monkeypatch.setenv("META_APP_SECRET", "test_meta_app_secret_12345")
+    monkeypatch.setenv("META_WEBHOOK_VERIFY_TOKEN", "test_verify_token_12345")
+    monkeypatch.setenv("RUVEXI_WABA_ID", "waba_ruvexi_official_001")
+    monkeypatch.setenv("RUVEXI_PHONE_NUMBER_ID", "phone_ruvexi_official_001")
+    monkeypatch.setenv("RUVEXI_WHATSAPP_ACCESS_TOKEN", "EAAG_SANDBOX_RUVEXI_OFFICIAL_TOKEN")
+    app.dependency_overrides[get_db] = override_get_db
     Base.metadata.drop_all(bind=TEST_ENGINE)
     Base.metadata.create_all(bind=TEST_ENGINE)
-    yield
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def _seed_salon_and_owner(db, salon_id: str, name: str, email: str, phone: str, role: str = "SALON_MANAGER"):

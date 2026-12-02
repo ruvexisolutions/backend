@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Dict, Any
 from sqlalchemy.orm import Session
+from app.core.config import is_background_worker_delivery_allowed
 from app.core.database import SessionLocal
 from app.core.models import (
     WhatsAppMessageLogModel,
@@ -50,6 +51,8 @@ class WhatsAppScheduler:
             await asyncio.sleep(60)
 
     async def run_once(self) -> Dict[str, int]:
+        if not is_background_worker_delivery_allowed():
+            return {"retried": 0, "scheduledReports": 0, "marketingCampaigns": 0, "uat_disabled": 1}
         db = SessionLocal()
         try:
             retried = await self.process_retry_queue(db)

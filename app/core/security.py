@@ -11,18 +11,18 @@ import bcrypt
 from jose import jwt, JWTError
 from cryptography.fernet import Fernet, InvalidToken
 
-_IS_PRODUCTION = (
-    os.getenv("ENVIRONMENT", "").lower() == "production"
-    or bool(os.getenv("RAILWAY_ENVIRONMENT"))
-)
+from app.core.config import get_app_env
+
+_APP_ENV = get_app_env()
+_IS_PRODUCTION = _APP_ENV == "production" or bool(os.getenv("RAILWAY_ENVIRONMENT"))
 SECRET_KEY = os.getenv("JWT_SECRET", "").strip()
 
 if not SECRET_KEY:
-    if _IS_PRODUCTION:
+    if _IS_PRODUCTION or _APP_ENV == "uat":
         raise RuntimeError(
-            "CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set in production!"
+            f"CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set in {_APP_ENV}!"
         )
-    # Ephemeral per-process fallback for local development only (no static secret in source code)
+    # Ephemeral per-process fallback for local development/test only (no static secret in source code)
     SECRET_KEY = secrets.token_urlsafe(48)
 
 ALGORITHM = "HS256"

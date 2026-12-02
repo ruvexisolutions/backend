@@ -188,9 +188,10 @@ def test_test_connection_endpoint(client, seed_test_data):
     assert data["testedAt"] is not None
 
 
-def test_meta_webhook_verification(client):
+def test_meta_webhook_verification(client, monkeypatch):
     """Hub verification challenge handshake."""
-    verify_token = os.getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "Ruvexi_meta_webhook_2026")
+    verify_token = "Ruvexi_meta_webhook_2026"
+    monkeypatch.setenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", verify_token)
 
     # Valid challenge
     res = client.get(
@@ -216,8 +217,19 @@ def test_meta_webhook_verification(client):
     assert res_bad.status_code == 403
 
 
-def test_webhook_delivery_tracking_and_idempotency(client, seed_test_data, db_session):
+def test_webhook_delivery_tracking_and_idempotency(client, seed_test_data, db_session, monkeypatch):
     """Webhook updates WhatsAppMessageModel status idempotently without state regression."""
+    import hashlib
+    import hmac
+    import json
+
+    app_secret = "test_meta_app_secret_integration"
+    monkeypatch.setenv("META_APP_SECRET", app_secret)
+
+    def _signed_headers(body_bytes: bytes) -> dict:
+        digest = hmac.new(app_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+        return {"X-Hub-Signature-256": f"sha256={digest}", "Content-Type": "application/json"}
+
     salon_b = seed_test_data["salon_b"]
     meta_id = "wamid.HBgLMjcxMjk4NDUxMA=="
 
@@ -257,7 +269,8 @@ def test_webhook_delivery_tracking_and_idempotency(client, seed_test_data, db_se
         }]
     }
 
-    res_wh = client.post("/api/v1/whatsapp/webhook", json=payload)
+    raw_body_1 = json.dumps(payload).encode("utf-8")
+    res_wh = client.post("/api/v1/whatsapp/webhook", content=raw_body_1, headers=_signed_headers(raw_body_1))
     assert res_wh.status_code == 200
     assert res_wh.json()["status"] == "ok"
 
@@ -267,7 +280,8 @@ def test_webhook_delivery_tracking_and_idempotency(client, seed_test_data, db_se
 
     # Now dispatch read status
     payload["entry"][0]["changes"][0]["value"]["statuses"][0]["status"] = "read"
-    res_wh2 = client.post("/api/v1/whatsapp/webhook", json=payload)
+    raw_body_2 = json.dumps(payload).encode("utf-8")
+    res_wh2 = client.post("/api/v1/whatsapp/webhook", content=raw_body_2, headers=_signed_headers(raw_body_2))
     assert res_wh2.status_code == 200
 
     db_session.refresh(msg)

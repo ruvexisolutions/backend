@@ -1,11 +1,16 @@
-﻿import os
+import os
 import re
 import urllib.parse
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
+from app.core.config import get_app_env
 
-# Database URL: SQLite by default for zero-setup friction, or PostgreSQL/Supabase
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./Ruvexi.db")
+_APP_ENV = get_app_env()
+# Database URL: SQLite by default for local dev/test, but NEVER in UAT mode
+_RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if _APP_ENV == "uat" and not _RAW_DATABASE_URL:
+    raise RuntimeError("UAT_STARTUP_BLOCKED: DATABASE_URL must be explicitly set when RUVEXI_ENV=uat.")
+DATABASE_URL = _RAW_DATABASE_URL or "sqlite:///./Ruvexi.db"
 
 # Convert legacy 'postgres://' or standard 'postgresql://' to explicit 'postgresql+psycopg2://'
 if DATABASE_URL.startswith("postgres://"):

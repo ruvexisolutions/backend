@@ -321,7 +321,7 @@ class CustomerModel(Base):
     tags_json = Column(Text, default="[]")
     notes = Column(Text, default="")
     last_service = Column(String(128), default="")
-    preferred_staff = Column(String(128), default="Priya Sharma")
+    preferred_staff = Column(String(128), default="")
     vip_tier = Column(String(64), default="Silver Member")
     branch_id = Column(String(64), default="")
     formula_notes = Column(Text, default="")

@@ -1,0 +1,20 @@
+-- =============================================================================
+-- RUVEXI P4.7 — Custom Additive Reconciliation Preview (DO NOT EXECUTE HERE)
+-- Preconditions:
+--   1. Verified 0001_baseline_schema stamped.
+--   2. Run `python -m alembic upgrade head` (`0002` -> `0006_prr02b_trial_backfill`)
+--      during maintenance window after backup confirmation.
+-- Notes:
+--   - `0002` adds `refunds`, `wallet_transactions`, and idempotent columns/constraints
+--     on `users`, `invitations`, `invoices`, `payments`.
+--   - `0003` adds `ai_usage_records`, `ai_audit_logs`.
+--   - `0004` adds 4 `ai_receptionist_*` tables.
+--   - `0005` adds 5 `marketing_*` tables.
+--   - `0006` runs idempotent `UPDATE salons` trial backfill only where trial_ends_at IS NULL.
+--   - Legacy extra tables (`inventory_items`, `inventory_stock_ledger`, `audit_logs`,
+--     `customer_formula_history`, `service_categories`, `staff_clock_logs`, `system_migrations`)
+--     are preserved untouched.
+-- =============================================================================
+
+-- Preview command (generate PostgreSQL SQL against isolated clone):
+-- python -m alembic upgrade 0001_baseline_schema:head --sql

@@ -1,6 +1,7 @@
 import os
 from typing import Optional, Dict, Any
 import httpx
+from app.core.config import is_uat_env, is_email_delivery_disabled
 
 
 RESEND_API_URL = "https://api.resend.com/emails"
@@ -65,9 +66,17 @@ def send_email_via_resend(
     Sends a transactional email via Resend REST API.
     Requires RESEND_API_KEY in environment variables.
     """
+    if is_uat_env() and is_email_delivery_disabled():
+        return {
+            "sent": False,
+            "blocked_by_uat_guard": True,
+            "sink": True,
+            "error": "Live email delivery is disabled in UAT environment.",
+        }
+
     api_key = (os.getenv("RESEND_API_KEY") or "").strip()
     if not api_key:
-        print(f"[Resend] RESEND_API_KEY not configured. Skipped email to {to_email}.")
+        print("[Resend] RESEND_API_KEY not configured. Skipped email delivery.")
         return {"sent": False, "error": "RESEND_API_KEY is not configured on the server."}
 
     from_email = (

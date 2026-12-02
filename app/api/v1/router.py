@@ -11,7 +11,7 @@ import httpx
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Body, Request, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Body, Request, status, Query, UploadFile, File, Form
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -176,11 +176,25 @@ def update_staff_performance_for_invoice(
     """Credits staff revenue, commission, and completed services count when an invoice is paid."""
     credits: Dict[str, tuple[float, int]] = {}
     for itm in items or []:
-        sid = str(itm.get("staffId") or "").strip()
-        sname = str(itm.get("staffName") or "").strip().lower()
         qty = max(1, int(itm.get("quantity") or 1))
         line_val = float(itm.get("price") or 0.0) * qty
         is_service = itm.get("type") != "product"
+        raw_staff_list = itm.get("staffList")
+        if isinstance(raw_staff_list, list) and len(raw_staff_list) > 0:
+            share_val = line_val / len(raw_staff_list)
+            for st_entry in raw_staff_list:
+                if not isinstance(st_entry, dict):
+                    continue
+                sid = str(st_entry.get("staffId") or "").strip()
+                sname = str(st_entry.get("staffName") or "").strip().lower()
+                key = sid or sname
+                if key:
+                    prev_rev, prev_cnt = credits.get(key, (0.0, 0))
+                    credits[key] = (prev_rev + share_val, prev_cnt + (qty if is_service else 0))
+            continue
+
+        sid = str(itm.get("staffId") or "").strip()
+        sname = str(itm.get("staffName") or "").strip().lower()
         key = sid or sname
         if key:
             prev_rev, prev_cnt = credits.get(key, (0.0, 0))
@@ -2031,14 +2045,24 @@ def update_salon(
     if "address" in data: salon.address = data["address"]
     if "timing" in data: salon.timing = data["timing"]
     if "logoUrl" in data:
+        raw_logo = str(data["logoUrl"] or "")
+        if raw_logo.startswith("data:") and len(raw_logo) > 4_200_000:
+            raise HTTPException(status_code=413, detail="Salon logo exceeds 2MB maximum size.")
         salon.logo_url = data["logoUrl"] or "/logo.png"
         salon.logo = data["logoUrl"] or "/logo.png"
     elif "logo" in data:
+        raw_logo = str(data["logo"] or "")
+        if raw_logo.startswith("data:") and len(raw_logo) > 4_200_000:
+            raise HTTPException(status_code=413, detail="Salon logo exceeds 2MB maximum size.")
         salon.logo = data["logo"] or "/logo.png"
         salon.logo_url = data["logo"] or "/logo.png"
     if "tagline" in data: salon.tagline = str(data["tagline"] or "")
     if "bannerPreset" in data: salon.banner_preset = str(data["bannerPreset"] or "blurple-nitro")
-    if "bannerUrl" in data: salon.banner_url = data["bannerUrl"] or None
+    if "bannerUrl" in data:
+        raw_banner = str(data["bannerUrl"] or "")
+        if raw_banner.startswith("data:") and len(raw_banner) > 8_400_000:
+            raise HTTPException(status_code=413, detail="Salon banner exceeds 5MB maximum size.")
+        salon.banner_url = data["bannerUrl"] or None
     if "bannerGradient" in data: salon.banner_gradient = data["bannerGradient"] or None
     if "accentColor" in data: salon.accent_color = str(data["accentColor"] or "#FACC15")
     if "upiId" in data:
@@ -2309,7 +2333,7 @@ def create_customer(
         tags_json=json.dumps(tags),
         notes=data.get("notes", ""),
         last_service=data.get("lastService", ""),
-        preferred_staff=data.get("preferredStaff", "Priya Sharma"),
+        preferred_staff=data.get("preferredStaff", ""),
         vip_tier=data.get("vipTier", "Silver Member"),
         formula_notes=data.get("formulaNotes", ""),
         patch_test_status=data.get("patchTestStatus", "Verified Safe"),
@@ -2367,6 +2391,9 @@ def import_customers(
         duplicate_strategy = payload.get("duplicateStrategy", "skip").lower()
     else:
         clients_list = []
+
+    if len(clients_list) > 1000:
+        raise HTTPException(status_code=400, detail="Maximum 1,000 clients per import batch.")
 
     imported_count = 0
     updated_count = 0
@@ -3201,7 +3228,7 @@ def create_appointment(
         end_time_val = minutes_to_24h(end_mins)
 
     staff_id_val = data.get("staffId", "")
-    staff_name_val = data.get("staffName", "Priya Sharma")
+    staff_name_val = data.get("staffName", "")
     chair_val = int(data.get("chairNumber") or 1)
 
     allow_double_booking = data.get("allowDoubleBooking", False)
@@ -3611,7 +3638,7 @@ def create_invoice(
             branch_id=effective_branch_id,
             name=cust_name,
             phone=cust_phone,
-            email=str(data.get("customerEmail") or f"{clean_slug.lower()}.cust{uuid.uuid4().hex[:6]}@example.com").strip(),
+            email=str(data.get("customerEmail") or "").strip(),
             gender=str(data.get("gender") or data.get("customerGender") or "Female").capitalize(),
             birthday=str(data.get("birthday") or data.get("dob") or data.get("customerDob") or "").strip(),
             total_visits=0,
@@ -7056,6 +7083,47 @@ def admin_mark_salon_paid(
     return {"success": True, "salon": salon.to_dict()}
 
 
+@router.post("/uploads/media", tags=["Uploads"])
+async def upload_salon_media_file(
+    file: UploadFile = File(...),
+    category: str = Form("logo"),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
+):
+    """Server-side multipart image upload validation (PNG/JPEG/WebP, magic-bytes, 2MB/5MB limits)."""
+    _, salon = context
+    allowed_categories = {"logo": 2 * 1024 * 1024, "banner": 5 * 1024 * 1024, "service": 5 * 1024 * 1024}
+    cat = (category or "logo").strip().lower()
+    if cat not in allowed_categories:
+        raise HTTPException(status_code=400, detail="Unsupported upload category.")
+
+    max_bytes = allowed_categories[cat]
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file is not allowed.")
+    if len(content) > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"File exceeds {limit_mb}MB maximum size for {cat}.")
+
+    is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = content.startswith(b"\xff\xd8\xff")
+    is_webp = len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    if not (is_png or is_jpeg or is_webp):
+        raise HTTPException(status_code=400, detail="Invalid image content. Only PNG, JPEG, and WebP are permitted.")
+
+    mime = "image/png" if is_png else ("image/jpeg" if is_jpeg else "image/webp")
+    b64 = base64.b64encode(content).decode("ascii")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(file.filename or f"{cat}.png"))
+    return {
+        "success": True,
+        "salonId": salon.id,
+        "category": cat,
+        "filename": safe_name,
+        "contentType": mime,
+        "sizeBytes": len(content),
+        "dataUrl": f"data:{mime};base64,{b64}",
+    }
+
+
 @router.post("/admin/salons/{salon_id}/set-status", tags=["MasterAdmin"])
 def admin_set_salon_status(
     salon_id: str,
@@ -7086,4 +7154,45 @@ def admin_set_salon_status(
     db.commit()
     db.refresh(salon)
     return {"success": True, "salon": salon.to_dict()}
+
+
+@router.post("/uploads/media", tags=["Uploads"])
+async def upload_salon_media_file(
+    file: UploadFile = File(...),
+    category: str = Form("logo"),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
+):
+    """Server-side multipart image upload validation (PNG/JPEG/WebP, magic-bytes, 2MB/5MB limits)."""
+    _, salon = context
+    allowed_categories = {"logo": 2 * 1024 * 1024, "banner": 5 * 1024 * 1024, "service": 5 * 1024 * 1024}
+    cat = (category or "logo").strip().lower()
+    if cat not in allowed_categories:
+        raise HTTPException(status_code=400, detail="Unsupported upload category.")
+
+    max_bytes = allowed_categories[cat]
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file is not allowed.")
+    if len(content) > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"File exceeds {limit_mb}MB maximum size for {cat}.")
+
+    is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = content.startswith(b"\xff\xd8\xff")
+    is_webp = len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    if not (is_png or is_jpeg or is_webp):
+        raise HTTPException(status_code=400, detail="Invalid image content. Only PNG, JPEG, and WebP are permitted.")
+
+    mime = "image/png" if is_png else ("image/jpeg" if is_jpeg else "image/webp")
+    b64 = base64.b64encode(content).decode("ascii")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(file.filename or f"{cat}.png"))
+    return {
+        "success": True,
+        "salonId": salon.id,
+        "category": cat,
+        "filename": safe_name,
+        "contentType": mime,
+        "sizeBytes": len(content),
+        "dataUrl": f"data:{mime};base64,{b64}",
+    }
 

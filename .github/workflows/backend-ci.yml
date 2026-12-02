@@ -1,0 +1,41 @@
+name: RUVEXI Backend CI
+
+on:
+  push:
+    branches:
+      - feature/p4-2-uat-backend-hardening
+  pull_request:
+    branches:
+      - main
+      - feature/p4-2-uat-backend-hardening
+
+jobs:
+  backend-verify:
+    name: Python Compile, Migrations, Security & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Python syntax & import check
+        run: |
+          python -m compileall -q app scripts tests
+          python -c "import app.main, app.core.config, app.core.security; print('imports ok')"
+
+      - name: Alembic migration graph check
+        run: |
+          alembic heads
+          alembic history
+
+      - name: Run P4.2 UAT Hardening, Security & Health Tests
+        run: pytest -q tests/test_p4_2_uat_hardening.py

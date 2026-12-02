@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import httpx
 from typing import Dict, Any, Optional, List
+from app.core.config import is_uat_env, is_whatsapp_delivery_disabled
 
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
@@ -88,6 +89,15 @@ class WhatsAppCloudService:
         active_phone_id = phone_number_id or self.phone_number_id
         active_token = access_token or self.access_token
 
+        if is_uat_env() and is_whatsapp_delivery_disabled():
+            return {
+                "success": False,
+                "blocked_by_uat_guard": True,
+                "is_live": False,
+                "sink": True,
+                "error": "Live WhatsApp delivery is disabled in UAT environment.",
+            }
+
         if active_phone_id and active_token and _is_sandbox_token(active_token):
             return {
                 "success": True,
@@ -165,6 +175,15 @@ class WhatsAppCloudService:
 
         active_phone_id = phone_number_id or self.phone_number_id
         active_token = access_token or self.access_token
+
+        if is_uat_env() and is_whatsapp_delivery_disabled():
+            return {
+                "success": False,
+                "blocked_by_uat_guard": True,
+                "is_live": False,
+                "sink": True,
+                "error": "Live WhatsApp template delivery is disabled in UAT environment.",
+            }
 
         if not active_phone_id or not active_token:
             return {

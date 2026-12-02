@@ -2,7 +2,9 @@ import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
+from app.core.config import get_app_env, validate_startup_config, verify_database_identity
 from app.core.database import engine, Base, SessionLocal
 from app.core.seed import seed_database
 from app.api.v1.router import router as api_v1_router
@@ -397,7 +399,26 @@ def seed_outlookgood9_catalog_if_empty():
         db.close()
 
 
-EXPECTED_ALEMBIC_HEAD = "0003_s2_01_ai_foundation"
+def _resolve_expected_alembic_head() -> str:
+    """Resolve the authoritative Alembic head from alembic.ini/alembic/versions without duplicating hardcoded revisions."""
+    try:
+        from pathlib import Path
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
+        if ini_path.exists():
+            cfg = Config(str(ini_path))
+            cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
+            heads = ScriptDirectory.from_config(cfg).get_heads()
+            if heads:
+                return heads[0]
+    except Exception:
+        pass
+    return "0006_prr02b_trial_backfill"
+
+
+EXPECTED_ALEMBIC_HEAD = _resolve_expected_alembic_head()
 
 
 def _is_production_env() -> bool:
@@ -437,6 +458,7 @@ def check_migration_status() -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_startup_config()
     is_sqlite = engine.dialect.name == "sqlite"
     is_prod = _is_production_env()
     allow_runtime_ddl = os.getenv("ALLOW_RUNTIME_SCHEMA_SYNC", "").strip().lower() == "true"
@@ -532,15 +554,45 @@ app.include_router(ai_receptionist_router)
 app.include_router(ai_marketing_router)
 app.include_router(style_studio_router)
 
-@app.get("/health", tags=["Health"])
-async def health_check():
-    """Health check endpoint used by uptime monitors and container orchestration."""
-    return {
-        "status": "healthy",
+def _evaluate_health_payload() -> tuple[int, dict]:
+    """Evaluate lightweight environment, DB identity, and connectivity status without exposing secrets."""
+    app_env = get_app_env()
+    identity = verify_database_identity(app_env=app_env)
+    db_connected = False
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        db_connected = True
+    except Exception:
+        db_connected = False
+
+    is_healthy = db_connected and (app_env != "uat" or identity.verified)
+    status_code = 200 if is_healthy else 503
+    payload = {
+        "status": "healthy" if is_healthy else "unhealthy",
         "service": "Ruvexi-api",
         "version": "1.0.0",
+        "environment": app_env,
+        "database_env": identity.database_env,
+        "database_identity_verified": identity.verified,
+        "database_connected": db_connected,
         "migration_status": check_migration_status(),
     }
+    return status_code, payload
+
+
+@app.get("/health", tags=["Health"])
+async def health_check():
+    """Health check endpoint used by uptime monitors and UAT environment identity gates."""
+    status_code, payload = _evaluate_health_payload()
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@app.get("/ready", tags=["Health"])
+async def readiness_check():
+    """Readiness check verifying DB connectivity and UAT database isolation."""
+    status_code, payload = _evaluate_health_payload()
+    return JSONResponse(status_code=status_code, content=payload)
 
 @app.get("/", tags=["Root"])
 async def root():

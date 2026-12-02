@@ -9,6 +9,7 @@ import hmac
 import hashlib
 import uuid
 from typing import Dict, Any, Optional
+from app.core.config import is_razorpay_live_rejected
 
 try:
     import razorpay
@@ -66,6 +67,14 @@ class RazorpayService:
             "manager_email": manager_email or "",
         }
 
+        if is_razorpay_live_rejected():
+            return {
+                "success": False,
+                "blocked_by_uat_guard": True,
+                "is_live": False,
+                "error": "Live Razorpay mode is rejected in UAT environment.",
+            }
+
         if self.is_configured and self.client:
             try:
                 order_data = {
@@ -102,6 +111,14 @@ class RazorpayService:
     def create_order(self, amount: float, receipt: str, notes: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Generic order creation helper for backward compatibility."""
         amount_in_paise = int(round(amount * 100))
+        if is_razorpay_live_rejected():
+            return {
+                "success": False,
+                "blocked_by_uat_guard": True,
+                "is_live": False,
+                "error": "Live Razorpay mode is rejected in UAT environment.",
+            }
+
         if self.is_configured and self.client:
             try:
                 order_data = {
