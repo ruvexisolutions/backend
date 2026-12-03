@@ -137,14 +137,17 @@ class AISettings:
                 except (TypeError, ValueError):
                     continue
 
+        openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+
         return cls(
-            ai_enabled=_env_bool("AI_ENABLED", default=False),
+            ai_enabled=_env_bool("AI_ENABLED", default=bool(openai_key or gemini_key)),
             default_provider=default_provider,
-            fallback_enabled=_env_bool("AI_FALLBACK_ENABLED", default=False),
+            fallback_enabled=_env_bool("AI_FALLBACK_ENABLED", default=bool(openai_key and gemini_key)),
             fallback_provider=fallback_provider,
-            openai_api_key=(os.getenv("OPENAI_API_KEY") or "").strip(),
+            openai_api_key=openai_key,
             openai_model_default=(os.getenv("OPENAI_MODEL_DEFAULT") or "gpt-4o-mini").strip(),
-            gemini_api_key=(os.getenv("GEMINI_API_KEY") or "").strip(),
+            gemini_api_key=gemini_key,
             gemini_model_default=(os.getenv("GEMINI_MODEL_DEFAULT") or "gemini-2.0-flash").strip(),
             request_timeout_seconds=_env_float("AI_REQUEST_TIMEOUT_SECONDS", 20.0, min_val=1.0, max_val=120.0),
             max_retries=_env_int("AI_MAX_RETRIES", 2, min_val=0, max_val=5),

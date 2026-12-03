@@ -80,10 +80,11 @@ class StyleStudioSettings:
             or os.getenv("TEST_REDIS_URL")
             or ""
         ).strip()
+        tryiton_key = (os.getenv("TRYITON_API_KEY") or "").strip()
         return cls(
-            enabled=_env_bool("STYLE_STUDIO_ENABLED", default=False),
+            enabled=_env_bool("STYLE_STUDIO_ENABLED", default=bool(tryiton_key)),
             provider=(os.getenv("STYLE_STUDIO_PROVIDER") or "tryiton").strip().lower(),
-            tryiton_api_key=(os.getenv("TRYITON_API_KEY") or "").strip(),
+            tryiton_api_key=tryiton_key,
             tryiton_base_url=(os.getenv("TRYITON_BASE_URL") or "https://tryiton.now/api/v1").strip().rstrip("/"),
             redis_url=redis_url,
             max_tryons_per_session=_env_int("STYLE_STUDIO_MAX_TRYONS_PER_SESSION", default=3, minimum=1),
