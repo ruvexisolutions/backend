@@ -67,17 +67,24 @@ class WhatsAppScheduler:
         from app.services.ai_marketing.campaign_executor import execute_campaign
 
         now = datetime.utcnow()
-        due = (
-            db.query(MarketingCampaignModel)
-            .filter(
-                MarketingCampaignModel.status == "SCHEDULED",
-                MarketingCampaignModel.scheduled_at != None,
-                MarketingCampaignModel.scheduled_at <= now,
+        try:
+            due = (
+                db.query(MarketingCampaignModel)
+                .filter(
+                    MarketingCampaignModel.status == "SCHEDULED",
+                    MarketingCampaignModel.scheduled_at != None,
+                    MarketingCampaignModel.scheduled_at <= now,
+                )
+                .order_by(MarketingCampaignModel.scheduled_at.asc())
+                .limit(limit)
+                .all()
             )
-            .order_by(MarketingCampaignModel.scheduled_at.asc())
-            .limit(limit)
-            .all()
-        )
+        except Exception as exc:
+            db.rollback()
+            if not getattr(self, "_warned_missing_marketing_table", False):
+                self._warned_missing_marketing_table = True
+                print(f"[WhatsApp Scheduler Notice] Skipping scheduled marketing campaigns (run 'alembic upgrade head'): {exc}")
+            return 0
         executed = 0
         for camp in due:
             try:
