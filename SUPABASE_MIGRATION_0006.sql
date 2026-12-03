@@ -907,9 +907,9 @@ ALTER TABLE invoices ADD COLUMN IF NOT EXISTS points_reversed INTEGER DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS ix_invoices_idempotency_key ON invoices (idempotency_key);
 
-DO \$\$ BEGIN ALTER TABLE invoices ADD CONSTRAINT uq_invoices_salon_idempotency UNIQUE (salon_id, idempotency_key); EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;
+DO  BEGIN ALTER TABLE invoices ADD CONSTRAINT uq_invoices_salon_idempotency UNIQUE (salon_id, idempotency_key); EXCEPTION WHEN duplicate_object THEN NULL; END ;
 
-DO \$\$ BEGIN ALTER TABLE payments ADD CONSTRAINT uq_payments_salon_ref UNIQUE (salon_id, provider_ref_id); EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;
+DO  BEGIN ALTER TABLE payments ADD CONSTRAINT uq_payments_salon_ref UNIQUE (salon_id, provider_ref_id); EXCEPTION WHEN duplicate_object THEN NULL; END ;
 
 CREATE TABLE IF NOT EXISTS wallet_transactions (
     id VARCHAR(64) NOT NULL, 
