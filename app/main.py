@@ -456,12 +456,24 @@ def check_migration_status() -> dict:
         }
 
 
+def _run_alembic_upgrade_head() -> None:
+    """Run Alembic migrations programmatically to head."""
+    from alembic import command
+    from alembic.config import Config
+
+    ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
+    cfg = Config(str(ini_path))
+    cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
+    command.upgrade(cfg, "head")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_startup_config()
     is_sqlite = engine.dialect.name == "sqlite"
     is_prod = _is_production_env()
     allow_runtime_ddl = os.getenv("ALLOW_RUNTIME_SCHEMA_SYNC", "").strip().lower() == "true"
+    skip_auto_migrate = os.getenv("SKIP_AUTO_MIGRATE", "").strip().lower() == "true"
 
     if is_sqlite and not is_prod:
         # Local SQLite dev/test convenience; production & PostgreSQL use Alembic migrations
@@ -473,11 +485,23 @@ async def lifespan(app: FastAPI):
     else:
         mig = check_migration_status()
         if mig["status"] != "current":
-            print(
-                f"[Database Migration Warning] Alembic state is '{mig['status']}' "
-                f"(current={mig['current_revision']}, expected={mig['expected_revision']}). "
-                f"Run 'alembic upgrade head' explicitly."
-            )
+            if not skip_auto_migrate:
+                try:
+                    print(
+                        f"[Database Migration] Upgrading schema from {mig['current_revision']} "
+                        f"to {mig['expected_revision']}..."
+                    )
+                    _run_alembic_upgrade_head()
+                    mig = check_migration_status()
+                    print(f"[Database Migration] Alembic state is now '{mig['status']}' (current={mig['current_revision']}).")
+                except Exception as exc:
+                    print(f"[Database Migration Error] Auto-upgrade failed: {exc}")
+            if mig["status"] != "current":
+                print(
+                    f"[Database Migration Warning] Alembic state is '{mig['status']}' "
+                    f"(current={mig['current_revision']}, expected={mig['expected_revision']}). "
+                    f"Run 'alembic upgrade head' explicitly."
+                )
 
     # Never call destructive wipe_all_data() during normal application startup.
     seed_outlookgood9_catalog_if_empty()
