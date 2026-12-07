@@ -6999,6 +6999,130 @@ def create_public_booking(
     }
 
 
+@router.post("/public/salons/{salon_slug}/consultation", tags=["PublicBooking"])
+def submit_public_consultation(
+    salon_slug: str,
+    data: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db)
+):
+    """Submits a salon-branded Hair & Scalp Consultation Card and schedules a consultation slot."""
+    slug_clean = (salon_slug or "").strip().lower()
+    salon = db.query(SalonModel).filter(
+        (SalonModel.slug.ilike(slug_clean)) | (SalonModel.id == salon_slug)
+    ).first()
+    if not salon:
+        raise HTTPException(status_code=404, detail="Salon not found.")
+
+    now = _utc_now()
+    if (salon.subscription_status or "").strip().lower() == "suspended":
+        raise HTTPException(status_code=403, detail="This salon is not currently accepting consultations.")
+    if not is_salon_operationally_entitled(salon, now=now):
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Online consultation is unavailable because this salon's 7-day trial or subscription has expired.",
+        )
+
+    client_name = str(data.get("clientName") or "").strip()
+    contact = str(data.get("contact") or "").strip()
+    digits = "".join(filter(str.isdigit, contact))
+    if not client_name or len(digits) < 10:
+        raise HTTPException(status_code=400, detail="Client name and valid 10-digit contact number are required.")
+
+    email = str(data.get("email") or "").strip().lower()
+    stylist_name = str(data.get("stylistName") or "Senior Specialist").strip() or "Senior Specialist"
+    date_val = str(data.get("preferredDate") or datetime.utcnow().strftime("%Y-%m-%d")).strip()
+    raw_time = str(data.get("preferredTime") or "11:00 AM").strip()
+    start_mins = parse_time_to_minutes(raw_time)
+    start_time_val = minutes_to_24h(start_mins)
+    end_time_val = minutes_to_24h(start_mins + 30)
+
+    # Format structured consultation card details
+    summary_parts = [
+        f"CONSULTATION CARD ({salon.name})",
+        f"Stylist: {stylist_name}",
+        f"Scalp Condition: {', '.join(data.get('scalpConditions') or []) or 'Not specified'}",
+        f"Hair Texture: {', '.join(data.get('hairTextures') or []) or 'Not specified'}",
+        f"Curl Pattern: {data.get('curlPattern') or 'Not specified'}",
+        f"Existing Chemical Treatments: {', '.join(data.get('chemicalTreatments') or []) or 'None'}",
+        f"Last Chemical Service: {data.get('lastChemicalDate') or 'N/A'}",
+        f"Treatment Expectation: {', '.join(data.get('expectations') or []) or 'Not specified'}",
+        f"Suggested Aftercare: {', '.join(data.get('aftercare') or []) or 'Not specified'}",
+        f"Health / Allergy Disclosure: {data.get('healthNotes') or 'None reported'}",
+        f"Client Signature: {data.get('clientSignature') or client_name}",
+    ]
+    if data.get("stylistSignature"):
+        summary_parts.append(f"Stylist Signature: {data.get('stylistSignature')}")
+    consultation_summary = "\n".join(summary_parts)
+
+    # Upsert Customer profile so CRM immediately holds the consultation card
+    cust = None
+    if len(digits) >= 10:
+        tail = digits[-10:]
+        for c in db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all():
+            c_digits = "".join(filter(str.isdigit, c.phone or ""))
+            if c_digits.endswith(tail):
+                cust = c
+                break
+
+    if not cust:
+        cust = CustomerModel(
+            id=f"cst_{uuid.uuid4().hex[:12]}",
+            salon_id=salon.id,
+            name=client_name,
+            phone=contact,
+            email=email,
+            notes=consultation_summary,
+        )
+        db.add(cust)
+        db.flush()
+    else:
+        existing_notes = (cust.notes or "").strip()
+        cust.notes = f"{consultation_summary}\n---\n{existing_notes}" if existing_notes else consultation_summary
+        if email and not cust.email:
+            cust.email = email
+
+    # Resolve stylist id if matched
+    staff_id_val = ""
+    matched_staff = (
+        db.query(StaffModel)
+        .filter(StaffModel.salon_id == salon.id, StaffModel.name.ilike(stylist_name))
+        .first()
+    )
+    if matched_staff:
+        staff_id_val = matched_staff.id
+
+    apt = AppointmentModel(
+        id=f"apt_{uuid.uuid4().hex[:12]}",
+        salon_id=salon.id,
+        customer_id=cust.id,
+        customer_name=client_name,
+        customer_phone=contact,
+        service_id="",
+        service_name="Hair & Scalp Consultation",
+        staff_id=staff_id_val,
+        staff_name=stylist_name,
+        date=date_val,
+        start_time=start_time_val,
+        end_time=end_time_val,
+        time=raw_time,
+        duration_minutes=30,
+        price=0.0,
+        status="Confirmed",
+        source="website_consultation",
+        notes=consultation_summary,
+    )
+    db.add(apt)
+    db.commit()
+    db.refresh(apt)
+
+    return {
+        "success": True,
+        "consultationCode": f"RXC-{apt.id[-6:].upper()}",
+        "appointment": apt.to_dict(),
+        "salon": _serialize_public_salon(salon),
+    }
+
+
 @router.post("/public/salons/{salon_slug}/feedback", tags=["PublicBooking"])
 def submit_public_feedback(
     salon_slug: str,
