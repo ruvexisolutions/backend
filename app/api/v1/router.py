@@ -783,8 +783,21 @@ def get_bootstrap_data(
 # ============================================================================
 # Authentication: Password Login, Signup, Reset
 # ============================================================================
+def _enforce_ip_rate_limit(
+    request: Request,
+    bucket: str,
+    max_requests: int,
+    window_seconds: int = 600,
+    detail: str = "Too many requests. Please wait a few minutes and try again.",
+) -> None:
+    """Enforces per-IP sliding-window rate limits on public and auth endpoints."""
+    if not check_rate_limit(bucket, _get_client_ip(request), max_requests=max_requests, window_seconds=window_seconds):
+        raise HTTPException(status_code=429, detail=detail)
+
+
 @router.post("/auth/login", tags=["Auth"])
-def login(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+def login(request: Request, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+    _enforce_ip_rate_limit(request, "auth_login_ip", max_requests=15, window_seconds=600, detail="Too many login attempts. Please wait 10 minutes.")
     identifier = (payload.get("email") or payload.get("identifier") or payload.get("phone") or "").strip().lower()
     password = payload.get("password") or ""
 
@@ -838,11 +851,12 @@ def login(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
 
 
 @router.post("/auth/google", tags=["Auth"])
-async def google_oauth_login(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+async def google_oauth_login(request: Request, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
     """
     Verifies Google OAuth access_token or ID token (credential) with Google servers,
     enforces email_verified and client_id (aud) check, and mints a real Ruvexi JWT.
     """
+    _enforce_ip_rate_limit(request, "auth_google_ip", max_requests=15, window_seconds=600, detail="Too many Google sign-in attempts. Please wait 10 minutes.")
     access_token = str(payload.get("accessToken") or "").strip()
     credential = str(payload.get("credential") or "").strip()
     expected_client_id = (
@@ -977,7 +991,8 @@ async def google_oauth_login(payload: Dict[str, Any] = Body(...), db: Session = 
 
 
 @router.post("/auth/signup", tags=["Auth"])
-def signup(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+def signup(request: Request, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+    _enforce_ip_rate_limit(request, "auth_signup_ip", max_requests=8, window_seconds=600, detail="Too many signup attempts. Please wait 10 minutes.")
     user_data = payload.get("user") or {}
     salon_data = payload.get("salon") or {}
 
@@ -1087,7 +1102,8 @@ def get_current_user_me(
 
 
 @router.post("/auth/forgot-password", tags=["Auth"])
-def forgot_password(payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+def forgot_password(request: Request, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
+    _enforce_ip_rate_limit(request, "auth_forgot_ip", max_requests=8, window_seconds=600, detail="Too many password reset requests. Please wait 10 minutes.")
     email = (payload.get("email") or "").strip().lower()
     if not email:
         raise HTTPException(status_code=400, detail="Work email address is required")
@@ -6861,10 +6877,12 @@ def get_public_salon_profile(
 @router.post("/public/salons/{salon_slug}/book", tags=["PublicBooking"])
 def create_public_booking(
     salon_slug: str,
+    request: Request,
     data: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
     """Creates a verified appointment from the public salon booking portal without staff login."""
+    _enforce_ip_rate_limit(request, "public_booking_ip", max_requests=15, window_seconds=600, detail="Too many booking requests. Please wait 10 minutes.")
     slug_clean = (salon_slug or "").strip().lower()
     salon = db.query(SalonModel).filter(
         (SalonModel.slug.ilike(slug_clean)) | (SalonModel.id == salon_slug)
@@ -7002,10 +7020,12 @@ def create_public_booking(
 @router.post("/public/salons/{salon_slug}/consultation", tags=["PublicBooking"])
 def submit_public_consultation(
     salon_slug: str,
+    request: Request,
     data: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
     """Submits a salon-branded Hair & Scalp Consultation Card and schedules a consultation slot."""
+    _enforce_ip_rate_limit(request, "public_consultation_ip", max_requests=10, window_seconds=600, detail="Too many consultation submissions. Please wait 10 minutes.")
     slug_clean = (salon_slug or "").strip().lower()
     salon = db.query(SalonModel).filter(
         (SalonModel.slug.ilike(slug_clean)) | (SalonModel.id == salon_slug)
@@ -7126,9 +7146,11 @@ def submit_public_consultation(
 @router.post("/public/salons/{salon_slug}/feedback", tags=["PublicBooking"])
 def submit_public_feedback(
     salon_slug: str,
+    request: Request,
     data: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
+    _enforce_ip_rate_limit(request, "public_feedback_ip", max_requests=10, window_seconds=600, detail="Too many feedback submissions. Please wait 10 minutes.")
     """Saves public customer review directly into the matched salon without requiring staff auth."""
     slug_clean = (salon_slug or "").strip().lower()
     salon = db.query(SalonModel).filter(
