@@ -3247,30 +3247,19 @@ def create_appointment(
     staff_name_val = data.get("staffName", "")
     chair_val = int(data.get("chairNumber") or 1)
 
-    allow_double_booking = data.get("allowDoubleBooking", False)
-
-    # Double-booking collision detection across all active statuses & normalized 24h minutes
-    if not allow_double_booking and (staff_id_val or staff_name_val):
-        day_appts = db.query(AppointmentModel).filter(
-            AppointmentModel.salon_id == salon.id,
-            AppointmentModel.date == date_val,
-        ).all()
-
-        for c_apt in day_appts:
-            if normalize_appt_status(c_apt.status) not in ("confirmed", "in_service", "scheduled"):
-                continue
-            same_staff = (staff_id_val and c_apt.staff_id == staff_id_val) or (
-                staff_name_val and c_apt.staff_name == staff_name_val
-            )
-            if not same_staff:
-                continue
-            c_start = parse_time_to_minutes(c_apt.start_time or c_apt.time)
-            c_end = parse_time_to_minutes(c_apt.end_time) if c_apt.end_time else (c_start + int(c_apt.duration_minutes or 45))
-            if (start_mins < c_end) and (end_mins > c_start):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Double-booking conflict: Stylist {staff_name_val} is already booked from {c_apt.start_time} to {c_apt.end_time} on {date_val} ({c_apt.service_name} for {c_apt.customer_name})."
-                )
+    allow_double_booking = bool(data.get("allowDoubleBooking", False))
+    staff_id_val, staff_name_val = _check_and_assign_appointment_slot(
+        db,
+        salon,
+        date_val=date_val,
+        start_mins=start_mins,
+        end_mins=end_mins,
+        raw_start=str(data.get("time") or start_time_val),
+        staff_id_val=staff_id_val,
+        staff_name_val=staff_name_val,
+        branch_id=effective_branch_id,
+        allow_double_booking=allow_double_booking,
+    )
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
@@ -6874,6 +6863,111 @@ def get_public_salon_profile(
     }
 
 
+def _check_and_assign_appointment_slot(
+    db: Session,
+    salon: SalonModel,
+    *,
+    date_val: str,
+    start_mins: int,
+    end_mins: int,
+    raw_start: str,
+    staff_id_val: str = "",
+    staff_name_val: str = "",
+    branch_id: Optional[str] = None,
+    allow_double_booking: bool = False,
+) -> tuple[str, str]:
+    """
+    Enforces salon/branch chair capacity and stylist availability with row locking,
+    and automatically assigns a free active stylist when 'any' is requested.
+    """
+    day_query = db.query(AppointmentModel).filter(
+        AppointmentModel.salon_id == salon.id,
+        AppointmentModel.date == date_val,
+    )
+    if branch_id:
+        day_query = day_query.filter(
+            (AppointmentModel.branch_id == branch_id)
+            | (AppointmentModel.branch_id == None)
+            | (AppointmentModel.branch_id == "")
+        )
+    day_appts = apply_for_update(day_query, db).all()
+
+    overlapping_appts = []
+    for c_apt in day_appts:
+        if normalize_appt_status(c_apt.status) not in ("confirmed", "in_service", "scheduled"):
+            continue
+        c_start = parse_time_to_minutes(c_apt.start_time or c_apt.time)
+        c_end = parse_time_to_minutes(c_apt.end_time) if c_apt.end_time else (c_start + int(c_apt.duration_minutes or 45))
+        if (start_mins < c_end) and (end_mins > c_start):
+            overlapping_appts.append(c_apt)
+
+    if not allow_double_booking:
+        chair_limit = salon.chairs or 6
+        if branch_id:
+            br = db.query(BranchModel).filter(BranchModel.id == branch_id, BranchModel.salon_id == salon.id).first()
+            if br and br.chairs:
+                chair_limit = br.chairs
+        if len(overlapping_appts) >= max(1, int(chair_limit)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"All {chair_limit} studio chairs are booked at {raw_start} on {date_val}. Please pick another time slot.",
+            )
+
+    wants_any = (
+        (staff_id_val or "").strip().lower() in ("", "any")
+        and (staff_name_val or "").strip().lower() in ("", "any", "any available specialist", "senior specialist")
+    )
+
+    if wants_any:
+        staff_query = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.is_active == True)
+        if branch_id:
+            staff_query = staff_query.filter(
+                (StaffModel.branch_id == branch_id)
+                | (StaffModel.branch_id == None)
+                | (StaffModel.branch_id == "")
+            )
+        active_staff = staff_query.all()
+        if active_staff:
+            for st in active_staff:
+                busy = any(
+                    (c_apt.staff_id == st.id) or (c_apt.staff_name == st.name)
+                    for c_apt in overlapping_appts
+                )
+                if not busy:
+                    return st.id, st.name
+            if not allow_double_booking:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"All stylists are booked at {raw_start} on {date_val}. Please pick another time slot.",
+                )
+            return active_staff[0].id, active_staff[0].name
+        return "", (staff_name_val or "Senior Specialist")
+
+    resolved_id = (staff_id_val or "").strip()
+    resolved_name = (staff_name_val or "").strip()
+    if resolved_id and not resolved_name:
+        st = db.query(StaffModel).filter(StaffModel.id == resolved_id, StaffModel.salon_id == salon.id).first()
+        if st:
+            resolved_name = st.name
+    elif resolved_name and not resolved_id:
+        st = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.name.ilike(resolved_name)).first()
+        if st:
+            resolved_id = st.id
+
+    if not allow_double_booking:
+        for c_apt in overlapping_appts:
+            same_staff = (resolved_id and c_apt.staff_id == resolved_id) or (
+                resolved_name and c_apt.staff_name == resolved_name
+            )
+            if same_staff:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Double-booking conflict: Stylist {resolved_name or resolved_id} is already booked at {raw_start} on {date_val}. Please pick another time slot.",
+                )
+
+    return resolved_id, resolved_name
+
+
 @router.post("/public/salons/{salon_slug}/book", tags=["PublicBooking"])
 def create_public_booking(
     salon_slug: str,
@@ -6932,37 +7026,16 @@ def create_public_booking(
     end_mins = start_mins + total_duration
     end_time_val = minutes_to_24h(end_mins)
 
-    staff_id_val = str(data.get("staffId") or "").strip()
-    staff_name_val = str(data.get("staffName") or "").strip()
-    if staff_id_val and staff_id_val != "any":
-        st = db.query(StaffModel).filter(StaffModel.id == staff_id_val, StaffModel.salon_id == salon.id).first()
-        if st:
-            staff_name_val = st.name
-    elif not staff_name_val or staff_id_val == "any":
-        first_staff = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.is_active == True).first()
-        staff_id_val = first_staff.id if first_staff else ""
-        staff_name_val = first_staff.name if first_staff else "Senior Specialist"
-
-    # Check stylist availability overlap
-    day_appts = db.query(AppointmentModel).filter(
-        AppointmentModel.salon_id == salon.id,
-        AppointmentModel.date == date_val,
-    ).all()
-    for c_apt in day_appts:
-        if normalize_appt_status(c_apt.status) not in ("confirmed", "in_service", "scheduled"):
-            continue
-        same_staff = (staff_id_val and c_apt.staff_id == staff_id_val) or (
-            staff_name_val and c_apt.staff_name == staff_name_val
-        )
-        if not same_staff:
-            continue
-        c_start = parse_time_to_minutes(c_apt.start_time or c_apt.time)
-        c_end = parse_time_to_minutes(c_apt.end_time) if c_apt.end_time else (c_start + int(c_apt.duration_minutes or 45))
-        if (start_mins < c_end) and (end_mins > c_start):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"{staff_name_val} is already booked at {raw_start} on {date_val}. Please pick another time slot."
-            )
+    staff_id_val, staff_name_val = _check_and_assign_appointment_slot(
+        db,
+        salon,
+        date_val=date_val,
+        start_mins=start_mins,
+        end_mins=end_mins,
+        raw_start=raw_start,
+        staff_id_val=str(data.get("staffId") or "").strip(),
+        staff_name_val=str(data.get("staffName") or "").strip(),
+    )
 
     # Upsert customer within this salon
     customer = db.query(CustomerModel).filter(
@@ -7101,15 +7174,15 @@ def submit_public_consultation(
         if email and not cust.email:
             cust.email = email
 
-    # Resolve stylist id if matched
-    staff_id_val = ""
-    matched_staff = (
-        db.query(StaffModel)
-        .filter(StaffModel.salon_id == salon.id, StaffModel.name.ilike(stylist_name))
-        .first()
+    staff_id_val, stylist_name = _check_and_assign_appointment_slot(
+        db,
+        salon,
+        date_val=date_val,
+        start_mins=start_mins,
+        end_mins=start_mins + 30,
+        raw_start=raw_time,
+        staff_name_val=stylist_name,
     )
-    if matched_staff:
-        staff_id_val = matched_staff.id
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
