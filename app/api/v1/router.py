@@ -1452,22 +1452,73 @@ def _find_invitation_by_token(db: Session, raw_token: str) -> Optional[Invitatio
     return db.query(InvitationModel).filter(InvitationModel.token == token_hash).first()
 
 
+_INVITE_PHONE_PREFIX = "phone:"
+
+
+def _normalize_invite_phone(raw_phone: str) -> str:
+    digits = "".join(filter(str.isdigit, raw_phone or ""))
+    if 10 <= len(digits) <= 15:
+        return digits
+    return ""
+
+
+def _parse_invitation_target(raw_target: str) -> tuple[str, Optional[str], Optional[str]]:
+    val = (raw_target or "").strip()
+    if val.lower().startswith(_INVITE_PHONE_PREFIX):
+        phone_digits = val[len(_INVITE_PHONE_PREFIX):].strip()
+        return ("phone", None, phone_digits or None)
+    return ("email", val.lower() or None, None)
+
+
 @router.post("/invitations", tags=["Invitations"])
 def create_receptionist_invitation(
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
     db: Session = Depends(get_db)
 ):
-    """Salon Manager creates a single-use, hashed-token invitation for a receptionist to join a specific branch."""
+    """Salon Manager creates a single-use, hashed-token invitation for a receptionist via email or phone number."""
     user, salon = context
-    email = (payload.get("email") or "").strip().lower()
+    raw_email = (payload.get("email") or "").strip().lower()
+    raw_phone = (payload.get("phone") or "").strip()
+    raw_contact = (payload.get("contact") or payload.get("identifier") or "").strip()
     raw_branch_id = payload.get("branchId") or payload.get("branch_id")
     branch_id = str(raw_branch_id).strip() if raw_branch_id else None
 
-    if not email or not _EMAIL_REGEX.match(email):
-        raise HTTPException(status_code=400, detail="A valid email address is required")
+    if raw_contact and not raw_email and not raw_phone:
+        if "@" in raw_contact:
+            raw_email = raw_contact.lower()
+        else:
+            raw_phone = raw_contact
 
-    existing_user = db.query(UserModel).filter(UserModel.email.ilike(email)).first()
+    # Allow callers passing a phone number in the `email` field as a fallback
+    if raw_email and not _EMAIL_REGEX.match(raw_email) and not raw_phone:
+        maybe_digits = _normalize_invite_phone(raw_email)
+        if maybe_digits:
+            raw_phone = raw_email
+            raw_email = ""
+
+    invite_type = "email"
+    email = ""
+    phone_digits = ""
+    if raw_email:
+        if not _EMAIL_REGEX.match(raw_email):
+            raise HTTPException(status_code=400, detail="A valid email address is required")
+        email = raw_email
+        invite_target = email
+    elif raw_phone:
+        phone_digits = _normalize_invite_phone(raw_phone)
+        if not phone_digits:
+            raise HTTPException(status_code=400, detail="A valid 10-to-15 digit phone number is required")
+        invite_type = "phone"
+        invite_target = f"{_INVITE_PHONE_PREFIX}{phone_digits}"
+    else:
+        raise HTTPException(status_code=400, detail="A valid email address or phone number is required")
+
+    if invite_type == "email":
+        existing_user = db.query(UserModel).filter(UserModel.email.ilike(email)).first()
+    else:
+        existing_user = db.query(UserModel).filter(UserModel.phone.ilike(f"%{phone_digits[-10:]}%")).first()
+
     if existing_user:
         if existing_user.salon_id != salon.id:
             raise HTTPException(
@@ -1482,8 +1533,13 @@ def create_receptionist_invitation(
             )
 
     # Prevent simultaneous invitation from another salon (strict 1 receptionist = 1 salon rule)
+    other_filter = (
+        InvitationModel.email.ilike(email)
+        if invite_type == "email"
+        else InvitationModel.email.ilike(f"{_INVITE_PHONE_PREFIX}%{phone_digits[-10:]}")
+    )
     active_other_invite = db.query(InvitationModel).filter(
-        InvitationModel.email.ilike(email),
+        other_filter,
         InvitationModel.is_accepted == False,
         InvitationModel.is_revoked == False,
         InvitationModel.expires_at >= datetime.utcnow(),
@@ -1512,10 +1568,15 @@ def create_receptionist_invitation(
             raise HTTPException(status_code=400, detail="Selected branch does not belong to this salon.")
         branch_name = branch_obj.name
 
-    # Revoke any previous pending invitations for the same (salon, email)
+    # Revoke any previous pending invitations for the same (salon, target)
+    same_target_filter = (
+        InvitationModel.email.ilike(email)
+        if invite_type == "email"
+        else InvitationModel.email.ilike(f"{_INVITE_PHONE_PREFIX}%{phone_digits[-10:]}")
+    )
     db.query(InvitationModel).filter(
         InvitationModel.salon_id == salon.id,
-        InvitationModel.email.ilike(email),
+        same_target_filter,
         InvitationModel.is_accepted == False,
         InvitationModel.is_revoked == False,
     ).update({"is_revoked": True}, synchronize_session="fetch")
@@ -1525,7 +1586,7 @@ def create_receptionist_invitation(
     invitation = InvitationModel(
         salon_id=salon.id,
         branch_id=branch_id,
-        email=email,
+        email=invite_target,
         role="SALON_RECEPTIONIST",
         token=token_hash,
         expires_at=datetime.utcnow() + timedelta(hours=48),
@@ -1536,28 +1597,41 @@ def create_receptionist_invitation(
     db.commit()
     db.refresh(invitation)
 
-    email_result = send_staff_invitation_email(
-        to_email=email,
-        salon_name=salon.name,
-        inviter_name=user.name,
-        invite_token=raw_invite_token,
-        branch_name=branch_name,
-    )
+    if invite_type == "email":
+        email_result = send_staff_invitation_email(
+            to_email=email,
+            salon_name=salon.name,
+            inviter_name=user.name,
+            invite_token=raw_invite_token,
+            branch_name=branch_name,
+        )
+    else:
+        email_result = {"sent": False, "error": None}
 
     inv_dict = invitation.to_dict()
     inv_dict["token"] = raw_invite_token  # Returned once at creation time for manager share link
+    inv_dict["inviteType"] = invite_type
+    if invite_type == "phone":
+        inv_dict["phone"] = phone_digits
+
+    if invite_type == "email":
+        msg = (
+            f"Receptionist invitation emailed to {email} via Resend. Valid for 48 hours."
+            if email_result.get("sent")
+            else f"Receptionist invitation generated for {email} (email delivery pending: {email_result.get('error')})."
+        )
+    else:
+        msg = f"Front Desk invite link generated for {raw_phone or phone_digits}. Share it so they can add their recovery email and set a password."
 
     return {
         "success": True,
         "invitation": inv_dict,
         "inviteUrl": f"/join/{raw_invite_token}",
+        "inviteType": invite_type,
+        "phone": phone_digits if invite_type == "phone" else None,
         "emailSent": bool(email_result.get("sent")),
         "emailError": email_result.get("error"),
-        "message": (
-            f"Receptionist invitation emailed to {email} via Resend. Valid for 48 hours."
-            if email_result.get("sent")
-            else f"Receptionist invitation generated for {email} (email delivery pending: {email_result.get('error')})."
-        ),
+        "message": msg,
     }
 
 
@@ -1583,9 +1657,14 @@ def get_invitation_details(token: str, request: Request, db: Session = Depends(g
         else None
     )
 
+    invite_type, invited_email, invited_phone = _parse_invitation_target(invitation.email)
+
     return {
         "valid": True,
-        "email": invitation.email,
+        "email": invited_email,
+        "phone": invited_phone,
+        "inviteType": invite_type,
+        "requiresEmail": invite_type == "phone",
         "role": "SALON_RECEPTIONIST",
         "salonName": salon.name if salon else "Ruvexi Studio",
         "branchName": branch.name if branch else (salon.branch if salon else "Main Branch"),
@@ -1653,9 +1732,18 @@ def request_invitation_otp(request: Request, payload: Dict[str, Any] = Body(...)
     ):
         raise HTTPException(status_code=400, detail="Invitation link is invalid or has expired")
 
-    clean_email = invitation.email.strip().lower()
-    if user_email and user_email != clean_email:
-        raise HTTPException(status_code=400, detail="Email address does not match the invitation")
+    invite_type, invited_email, _invited_phone = _parse_invitation_target(invitation.email)
+    if invite_type == "phone":
+        if not user_email or not _EMAIL_REGEX.match(user_email):
+            raise HTTPException(
+                status_code=400,
+                detail="A valid email address is required for verification and password reset",
+            )
+        clean_email = user_email
+    else:
+        clean_email = invited_email or invitation.email.strip().lower()
+        if user_email and user_email != clean_email:
+            raise HTTPException(status_code=400, detail="Email address does not match the invitation")
 
     # Per-account rate limiting: max 5 requests per 10 minutes
     ten_min_ago = datetime.utcnow() - timedelta(minutes=10)
@@ -1747,12 +1835,25 @@ def accept_receptionist_invitation(
     if not salon:
         raise HTTPException(status_code=404, detail="Salon workspace not found")
 
-    clean_email = invitation.email.strip().lower()
-    if user_email and user_email != clean_email:
-        raise HTTPException(status_code=400, detail="Email address does not match the invitation")
+    invite_type, invited_email, invited_phone = _parse_invitation_target(invitation.email)
+    if invite_type == "phone":
+        if not user_email or not _EMAIL_REGEX.match(user_email):
+            raise HTTPException(
+                status_code=400,
+                detail="A valid email address is required for verification and password reset",
+            )
+        clean_email = user_email
+        if not phone and invited_phone:
+            phone = invited_phone
+    else:
+        clean_email = invited_email or invitation.email.strip().lower()
+        if user_email and user_email != clean_email:
+            raise HTTPException(status_code=400, detail="Email address does not match the invitation")
 
     branch_id = invitation.branch_id
     existing_user = db.query(UserModel).filter(UserModel.email.ilike(clean_email)).first()
+    if not existing_user and invited_phone:
+        existing_user = db.query(UserModel).filter(UserModel.phone.ilike(f"%{invited_phone[-10:]}%")).first()
 
     # Existing-user check: must authenticate BEFORE accepting (never issue a JWT by invite alone)
     if existing_user:
@@ -1760,12 +1861,14 @@ def accept_receptionist_invitation(
         if not auth_user:
             raise HTTPException(
                 status_code=401,
-                detail="An account already exists for this email. Please sign in first to accept this invitation."
+                detail="An account already exists for this email or phone. Please sign in first to accept this invitation."
             )
-        if auth_user.id != existing_user.id or (auth_user.email or "").strip().lower() != clean_email:
+        if auth_user.id != existing_user.id or (
+            invite_type == "email" and (auth_user.email or "").strip().lower() != clean_email
+        ):
             raise HTTPException(
                 status_code=403,
-                detail="Authenticated account does not match the invited email address."
+                detail="Authenticated account does not match the invited account."
             )
         if existing_user.salon_id != salon.id:
             raise HTTPException(
