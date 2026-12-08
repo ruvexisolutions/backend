@@ -30,7 +30,7 @@ def _env_tuple(name: str, default: Tuple[str, ...]) -> Tuple[str, ...]:
     return items or default
 
 
-VALID_STYLE_STUDIO_PROVIDERS = ("tryiton",)
+VALID_STYLE_STUDIO_PROVIDERS = ("tryiton", "gemini")
 
 TRYITON_PRIVACY_DISCLOSURE = (
     "1) Face-shape analysis runs locally on your device using facial proportions only; RUVEXI never uploads "
@@ -52,6 +52,8 @@ class StyleStudioSettings:
     provider: str = "tryiton"
     tryiton_api_key: str = ""
     tryiton_base_url: str = "https://tryiton.now/api/v1"
+    gemini_api_key: str = ""
+    gemini_image_model: str = "gemini-2.5-flash-image"
     redis_url: str = ""
     max_tryons_per_session: int = 3
     session_ttl_seconds: int = 3600
@@ -81,11 +83,15 @@ class StyleStudioSettings:
             or ""
         ).strip()
         tryiton_key = (os.getenv("TRYITON_API_KEY") or "").strip()
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        default_provider = "tryiton" if tryiton_key else ("gemini" if gemini_key else "tryiton")
         return cls(
-            enabled=_env_bool("STYLE_STUDIO_ENABLED", default=bool(tryiton_key)),
-            provider=(os.getenv("STYLE_STUDIO_PROVIDER") or "tryiton").strip().lower(),
+            enabled=_env_bool("STYLE_STUDIO_ENABLED", default=bool(tryiton_key or gemini_key)),
+            provider=(os.getenv("STYLE_STUDIO_PROVIDER") or default_provider).strip().lower(),
             tryiton_api_key=tryiton_key,
             tryiton_base_url=(os.getenv("TRYITON_BASE_URL") or "https://tryiton.now/api/v1").strip().rstrip("/"),
+            gemini_api_key=gemini_key,
+            gemini_image_model=(os.getenv("GEMINI_STYLE_STUDIO_MODEL") or "gemini-2.5-flash-image").strip(),
             redis_url=redis_url,
             max_tryons_per_session=_env_int("STYLE_STUDIO_MAX_TRYONS_PER_SESSION", default=3, minimum=1),
             session_ttl_seconds=_env_int("STYLE_STUDIO_SESSION_TTL_SECONDS", default=3600, minimum=60),
@@ -119,14 +125,19 @@ class StyleStudioSettings:
             issues.append(f"Unsupported STYLE_STUDIO_PROVIDER: {self.provider}")
         if self.enabled and self.provider == "tryiton" and not self.tryiton_api_key:
             issues.append("STYLE_STUDIO_ENABLED is true but TRYITON_API_KEY is not configured.")
+        if self.enabled and self.provider == "gemini" and not self.gemini_api_key:
+            issues.append("STYLE_STUDIO_ENABLED is true with provider=gemini but GEMINI_API_KEY is not configured.")
         return issues
 
     @property
     def is_tryon_available(self) -> bool:
+        has_provider_key = (
+            (self.provider == "tryiton" and bool(self.tryiton_api_key))
+            or (self.provider == "gemini" and bool(self.gemini_api_key))
+        )
         return bool(
             self.enabled
-            and self.provider == "tryiton"
-            and self.tryiton_api_key
+            and has_provider_key
             and self.redis_url
             and not self.validate()
         )

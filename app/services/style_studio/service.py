@@ -13,6 +13,7 @@ from app.services.style_studio.face_style_catalog import (
     get_supported_haircut,
 )
 from app.services.style_studio.provider_base import StyleTryOnProvider, TryOnProviderError
+from app.services.style_studio.providers.gemini_adapter import GeminiStyleAdapter
 from app.services.style_studio.providers.tryiton_adapter import TryItOnAdapter
 from app.services.style_studio.recommendation_engine import generate_recommendations
 from app.services.style_studio.schemas import (
@@ -71,6 +72,8 @@ def _require_style_studio_enabled(settings: StyleStudioSettings) -> None:
 def _get_provider(settings: StyleStudioSettings) -> StyleTryOnProvider:
     if settings.provider == "tryiton":
         return TryItOnAdapter(settings)
+    if settings.provider == "gemini":
+        return GeminiStyleAdapter(settings)
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Configured Style Studio provider is unavailable.",
@@ -169,7 +172,7 @@ async def submit_virtual_tryon(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Explicit photo-processing consent is required before virtual try-on.",
         )
-    if not settings.tryiton_api_key or settings.validate():
+    if settings.validate():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Virtual try-on provider is not configured.",
@@ -252,7 +255,7 @@ async def get_virtual_tryon_status(
     salon = _resolve_entitled_salon(db, salon_slug)
     settings = StyleStudioSettings.from_env()
     _require_style_studio_enabled(settings)
-    if not settings.tryiton_api_key or settings.validate():
+    if settings.validate():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Virtual try-on provider is not configured.",
