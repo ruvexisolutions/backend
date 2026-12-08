@@ -990,6 +990,27 @@ async def google_oauth_login(request: Request, payload: Dict[str, Any] = Body(..
     }
 
 
+def _assert_unique_salon_name(db: Session, raw_name: str, exclude_salon_id: Optional[str] = None) -> str:
+    """Enforces case-insensitive & whitespace-normalized uniqueness of salon names across owners."""
+    cleaned = " ".join((raw_name or "").strip().split())
+    if not cleaned:
+        return ""
+    target = cleaned.lower()
+    for existing in db.query(SalonModel).all():
+        if exclude_salon_id and existing.id == exclude_salon_id:
+            continue
+        existing_norm = " ".join((existing.name or "").strip().split()).lower()
+        if existing_norm == target:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"A salon named '{cleaned}' is already registered. "
+                    "Only one salon owner can register this salon name; ask the owner to add you or create a branch."
+                ),
+            )
+    return cleaned
+
+
 @router.post("/auth/signup", tags=["Auth"])
 def signup(request: Request, payload: Dict[str, Any] = Body(...), db: Session = Depends(get_db)):
     _enforce_ip_rate_limit(request, "auth_signup_ip", max_requests=8, window_seconds=600, detail="Too many signup attempts. Please wait 10 minutes.")
@@ -1012,7 +1033,15 @@ def signup(request: Request, payload: Dict[str, Any] = Body(...), db: Session = 
     if existing_user:
         raise HTTPException(status_code=400, detail="An account with this email address already exists. Please sign in.")
 
-    salon_name = salon_data.get("name") or f"{name}'s Atelier"
+    raw_salon_name = (salon_data.get("name") or "").strip()
+    if raw_salon_name:
+        salon_name = _assert_unique_salon_name(db, raw_salon_name)
+    else:
+        salon_name = f"{name}'s Atelier"
+        # Ensure auto-generated fallback name is also unique if needed
+        existing_fallback = db.query(SalonModel).filter(SalonModel.name.ilike(salon_name)).first()
+        if existing_fallback:
+            salon_name = f"{salon_name} ({uuid.uuid4().hex[:4].upper()})"
     slug = salon_name.lower().replace(" ", "-").replace("'", "")
     now = datetime.utcnow()
     trial_end = now + timedelta(days=7)
@@ -2048,7 +2077,11 @@ def update_salon(
             detail="GSTIN and tax customization is locked during the 7-day trial. Upgrade to Pro."
         )
 
-    if "name" in data: salon.name = data["name"]
+    if "name" in data:
+        new_name = _assert_unique_salon_name(db, str(data["name"] or ""), exclude_salon_id=salon.id)
+        if not new_name:
+            raise HTTPException(status_code=400, detail="Salon name cannot be empty.")
+        salon.name = new_name
     if "branch" in data: salon.branch = data["branch"]
     if "city" in data: salon.city = data["city"]
     if "currency" in data: salon.currency = data["currency"]
