@@ -354,52 +354,6 @@ def run_one_time_fresh_launch_wipe():
         db.close()
 
 
-def seed_outlookgood9_catalog_if_empty():
-    """Seeds the 125 OLG_CATALOG services for outlookgood9@gmail.com if its salon currently has 0 services."""
-    db = SessionLocal()
-    try:
-        from app.core.models import UserModel, SalonModel, ServiceModel
-        from app.core.olg_catalog import OLG_CATALOG
-
-        target_email = "outlookgood9@gmail.com"
-        salon_ids = set()
-        for u in db.query(UserModel).filter(UserModel.email.ilike(target_email)).all():
-            if u.salon_id:
-                salon_ids.add(u.salon_id)
-        for s in db.query(SalonModel).filter(SalonModel.email.ilike(target_email)).all():
-            salon_ids.add(s.id)
-
-        for sid in salon_ids:
-            existing_olg_count = db.query(ServiceModel).filter(
-                ServiceModel.salon_id == sid,
-                ServiceModel.id.like("srv_olg_%"),
-            ).count()
-            if existing_olg_count == 0:
-                for item in OLG_CATALOG:
-                    svc_id = f"{item['id']}_{sid[-6:]}"
-                    if not db.query(ServiceModel).filter(ServiceModel.id == svc_id).first():
-                        db.add(ServiceModel(
-                            id=svc_id,
-                            salon_id=sid,
-                            category=item.get("category", "Hair"),
-                            name=item["name"],
-                            duration_minutes=int(item.get("duration_minutes") or 30),
-                            buffer_minutes=int(item.get("buffer_minutes") or 5),
-                            price=float(item.get("price") or 0.0),
-                            description=item.get("description", ""),
-                            is_online_bookable=bool(item.get("is_online_bookable", True)),
-                            is_active=bool(item.get("is_active", True)),
-                            popular=bool(item.get("popular", False)),
-                        ))
-                db.commit()
-                print(f"[OLG Catalog Seed] Seeded {len(OLG_CATALOG)} services for {target_email} (salon {sid})")
-    except Exception as e:
-        db.rollback()
-        print(f"[OLG Catalog Seed Notice] {e}")
-    finally:
-        db.close()
-
-
 def _resolve_expected_alembic_head() -> str:
     """Resolve the authoritative Alembic head from alembic.ini/alembic/versions without duplicating hardcoded revisions."""
     try:
@@ -504,8 +458,7 @@ async def lifespan(app: FastAPI):
                     f"Run 'alembic upgrade head' explicitly."
                 )
 
-    # Never call destructive wipe_all_data() during normal application startup.
-    seed_outlookgood9_catalog_if_empty()
+    # Never call destructive wipe_all_data() or hardcoded account seeding during startup.
 
     from app.services.ai.config import AISettings
     ai_ok, ai_issues = AISettings.from_env().validate_config()

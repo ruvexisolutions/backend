@@ -173,3 +173,35 @@ def test_unauthenticated_requests_strictly_rejected_401(client, seed_test_data):
         headers={"x-salon-id": seed_test_data["salon_a"].id}
     )
     assert res_spoof.status_code == 401
+
+
+def test_outlookgood9_bootstrap_starts_clean_without_auto_seed(client, monkeypatch):
+    """Fresh signup and bootstrap for outlookgood9@gmail.com must return zero seeded services."""
+    import app.api.v1.router as router_mod
+
+    monkeypatch.setattr(router_mod, "send_welcome_email", lambda *args, **kwargs: {"sent": True})
+
+    signup_resp = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "salon": {"name": "Clean Outlook Studio", "city": "Bengaluru"},
+            "user": {
+                "name": "Outlook Owner",
+                "email": "outlookgood9@gmail.com",
+                "password": "StrongPassword123!",
+            },
+        },
+    )
+    assert signup_resp.status_code == 200
+    token = signup_resp.json()["token"]
+
+    boot_resp = client.get(
+        "/api/v1/bootstrap",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert boot_resp.status_code == 200
+    boot_data = boot_resp.json()
+    assert boot_data["services"] == []
+    assert boot_data["customers"] == []
+    assert boot_data["appointments"] == []
+    assert boot_data["invoices"] == []

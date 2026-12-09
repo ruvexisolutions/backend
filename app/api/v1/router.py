@@ -943,40 +943,6 @@ def get_bootstrap_data(
     user, salon = context
 
     salon_id = salon.id
-
-    # Seed 125 OLG_CATALOG services for outlookgood9@gmail.com if their salon has 0 services
-    if (
-        (user and (user.email or "").strip().lower() == "outlookgood9@gmail.com")
-        or (salon and (salon.email or "").strip().lower() == "outlookgood9@gmail.com")
-    ):
-        existing_olg_count = db.query(ServiceModel).filter(
-            ServiceModel.salon_id == salon_id,
-            ServiceModel.id.like("srv_olg_%"),
-        ).count()
-        if existing_olg_count == 0:
-            try:
-                from app.core.olg_catalog import OLG_CATALOG
-                for item in OLG_CATALOG:
-                    svc_id = f"{item['id']}_{salon_id[-6:]}"
-                    if not db.query(ServiceModel).filter(ServiceModel.id == svc_id).first():
-                        db.add(ServiceModel(
-                            id=svc_id,
-                            salon_id=salon_id,
-                            category=item.get("category", "Hair"),
-                            name=item["name"],
-                            duration_minutes=int(item.get("duration_minutes") or 30),
-                            buffer_minutes=int(item.get("buffer_minutes") or 5),
-                            price=float(item.get("price") or 0.0),
-                            description=item.get("description", ""),
-                            is_online_bookable=bool(item.get("is_online_bookable", True)),
-                            is_active=bool(item.get("is_active", True)),
-                            popular=bool(item.get("popular", False)),
-                        ))
-                db.commit()
-            except Exception as ex:
-                db.rollback()
-                print(f"[OLG Bootstrap Seed Notice] {ex}")
-
     auth_branch_id = resolve_authorized_branch_id(user, salon_id, branch_id, db)
 
     customers_q = db.query(CustomerModel).filter(CustomerModel.salon_id == salon_id).all()
