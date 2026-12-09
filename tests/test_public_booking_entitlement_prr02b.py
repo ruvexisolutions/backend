@@ -12,6 +12,11 @@ from app.core.models import AppointmentModel, CustomerModel, SalonModel
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def _enable_subscription_gating(monkeypatch):
+    monkeypatch.setenv("ENFORCE_SUBSCRIPTION_GATING", "true")
+
+
 def test_public_booking_entitlement_and_controlled_clock_boundaries(client, db_session, seed_test_data, monkeypatch):
     """Verify public discovery, profile, booking, and webchat enforce trial expiry, paid, and suspended states."""
     salon_a = seed_test_data["salon_a"]

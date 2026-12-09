@@ -3,7 +3,14 @@
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from app.core.models import SalonModel
+
+
+@pytest.fixture(autouse=True)
+def _enable_subscription_gating(monkeypatch):
+    monkeypatch.setenv("ENFORCE_SUBSCRIPTION_GATING", "true")
 
 
 def test_core_saas_state_a_active_trial_operations_without_ai_or_meta(client, seed_test_data, monkeypatch):

@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.config import is_subscription_gating_enabled
 from app.core.models import AIReceptionistConversationModel, BranchModel, SalonModel
 from app.services.ai.orchestrator import AIOrchestrator
 from app.services.ai_receptionist.conversation import (
@@ -28,7 +29,7 @@ def _resolve_public_salon(db: Session, salon_slug: str) -> SalonModel:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Salon not found.")
     if (salon.subscription_status or "").strip().lower() == "suspended":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This salon is not currently accepting online bookings.")
-    if not salon.is_trial_active():
+    if is_subscription_gating_enabled() and not salon.is_trial_active():
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="Website chat booking is unavailable because this salon's 7-day trial or subscription has expired.",

@@ -201,3 +201,12 @@ def is_background_worker_delivery_allowed() -> bool:
     if is_uat_env():
         return os.getenv("UAT_ALLOW_WORKER_DELIVERY", "").strip().lower() == "true"
     return True
+
+
+def is_subscription_gating_enabled() -> bool:
+    """
+    Controls whether 7-day trial expiry (402) and paid-plan locks (403) are enforced.
+    Defaults to False (bypassed) until billing enforcement is explicitly turned on.
+    """
+    raw = (os.getenv("ENFORCE_SUBSCRIPTION_GATING") or "false").strip().lower()
+    return raw in ("1", "true", "yes", "on")

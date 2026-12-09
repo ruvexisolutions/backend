@@ -31,11 +31,12 @@ def test_receptionist_denied_whatsapp_settings(client, seed_test_data):
     assert res_disc.status_code == 403
 
 
-def test_manager_access_and_trial_restriction(client, seed_test_data):
+def test_manager_access_and_trial_restriction(client, seed_test_data, monkeypatch):
     """
     Manager of salon in trial cannot configure external credentials (returns 403),
     while Manager of active Pro subscription can configure.
     """
+    monkeypatch.setenv("ENFORCE_SUBSCRIPTION_GATING", "true")
     token_mgr_a = seed_test_data["token_mgr_a"] # Trial salon
     token_mgr_b = seed_test_data["token_mgr_b"] # Active Pro salon
 

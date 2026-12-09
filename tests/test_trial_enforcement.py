@@ -3,8 +3,15 @@
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from app.core.models import SalonModel, UserModel
 from app.core.security import create_access_token, hash_password
+
+
+@pytest.fixture(autouse=True)
+def _enable_subscription_gating(monkeypatch):
+    monkeypatch.setenv("ENFORCE_SUBSCRIPTION_GATING", "true")
 
 
 def _create_separate_master_admin(db_session):
@@ -288,3 +295,59 @@ def test_trial_expiry_utc_boundaries_controlled_clock(client, seed_test_data, db
         headers=headers_rec,
         json={"name": "Boundary After", "phone": "+919811100003"},
     ).status_code == 402
+
+
+def test_default_subscription_gating_bypass_allows_expired_trial_and_paid_features(
+    client, seed_test_data, db_session, monkeypatch
+):
+    """When ENFORCE_SUBSCRIPTION_GATING is unset/false, expired trial & paid-plan locks are bypassed."""
+    monkeypatch.delenv("ENFORCE_SUBSCRIPTION_GATING", raising=False)
+    salon_a = seed_test_data["salon_a"]
+    salon_b = seed_test_data["salon_b"]
+    headers_mgr_a = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+    headers_rec_a = {"Authorization": f"Bearer {seed_test_data['token_rec_a']}"}
+
+    salon_a_db = db_session.query(SalonModel).filter(SalonModel.id == salon_a.id).first()
+    salon_a_db.subscription_status = "trial"
+    salon_a_db.trial_ends_at = datetime.utcnow() - timedelta(days=30)
+
+    salon_b_db = db_session.query(SalonModel).filter(SalonModel.id == salon_b.id).first()
+    salon_b_db.subscription_status = "suspended"
+    db_session.commit()
+
+    # 1. Status & operational endpoints work without 402 even on expired trial
+    sub_res = client.get("/api/v1/subscription/status", headers=headers_mgr_a)
+    assert sub_res.status_code == 200
+    assert sub_res.json()["status"] == "active"
+    assert sub_res.json()["isTrialActive"] is True
+    assert sub_res.json()["subscriptionGatingEnabled"] is False
+    assert sub_res.json()["features"]["branch_management"] is True
+
+    assert client.get("/api/v1/expenses", headers=headers_mgr_a).status_code == 200
+    assert client.get("/api/v1/branches", headers=headers_mgr_a).status_code == 200
+    assert client.get("/api/v1/reports/summary?range=month", headers=headers_mgr_a).status_code == 200
+    assert client.post(
+        "/api/v1/customers",
+        headers=headers_rec_a,
+        json={"name": "Bypass Guest", "phone": "+919822211111"},
+    ).status_code == 200
+
+    # 2. Multi-branch, GSTIN, WhatsApp status, and public booking work without 403/402
+    assert client.post(
+        "/api/v1/branches",
+        headers=headers_mgr_a,
+        json={"name": "Bypass Second Studio"},
+    ).status_code == 200
+    assert client.put(
+        "/api/v1/salon",
+        headers=headers_mgr_a,
+        json={"gstin": "29ABCDE1234F1Z5"},
+    ).status_code == 200
+    wa_res = client.get("/api/v1/whatsapp/status", headers=headers_mgr_a)
+    assert wa_res.status_code == 200
+    assert wa_res.json()["canConfigure"] is True
+    assert wa_res.json()["isTrial"] is False
+    assert client.get(f"/api/v1/public/salons/{salon_a.slug}").status_code == 200
+
+    # 3. Suspended salons remain blocked
+    assert client.get(f"/api/v1/public/salons/{salon_b.slug}").status_code == 403

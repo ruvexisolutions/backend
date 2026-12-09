@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import is_subscription_gating_enabled
 from app.core.database import get_db
 from app.services.email_service import (
     send_staff_invitation_email,
@@ -596,8 +597,12 @@ def _utc_now() -> datetime:
 
 
 def is_salon_operationally_entitled(salon: SalonModel, now: Optional[datetime] = None) -> bool:
-    """Returns True when the salon has an active paid subscription or an unexpired 7-day trial."""
+    """Returns True when the salon has an active paid subscription or an unexpired 7-day trial (or when gating is bypassed)."""
     status_val = (salon.subscription_status or "").strip().lower()
+    if status_val == "suspended":
+        return False
+    if not is_subscription_gating_enabled():
+        return True
     if status_val == "active":
         return True
     if status_val == "trial":
@@ -609,7 +614,10 @@ def compute_salon_feature_flags(salon: SalonModel, now: Optional[datetime] = Non
     """Computes effective server-side feature availability based on subscription state."""
     current = now or _utc_now()
     entitled = is_salon_operationally_entitled(salon, now=current)
-    is_paid = (salon.subscription_status or "").strip().lower() == "active"
+    is_paid = (
+        (not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended")
+        or (salon.subscription_status or "").strip().lower() == "active"
+    )
     return {
         "receptionist_pos": entitled,
         "appointments": entitled,
@@ -680,9 +688,11 @@ def require_operational_manager(
 def require_active_subscription(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
 ) -> tuple[UserModel, SalonModel]:
-    """Enforces an active paid subscription (Pro or Enterprise); rejects trial accounts with HTTP 403."""
+    """Enforces an active paid subscription (Pro or Enterprise) unless gating is temporarily bypassed."""
     user, salon = context
     if is_master_admin_user(user):
+        return user, salon
+    if not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended":
         return user, salon
     if (salon.subscription_status or "").strip().lower() != "active":
         raise HTTPException(
@@ -2275,10 +2285,16 @@ def get_subscription_status(
     """Returns server-authoritative trial countdown and effective feature eligibility for the active salon."""
     _, salon = context
     now = _utc_now()
+    gating_enabled = is_subscription_gating_enabled()
     trial_active = salon.is_trial_active(now=now)
     effective_end = salon.effective_trial_ends_at()
     raw_status = (salon.subscription_status or "trial").strip().lower()
-    effective_status = "expired" if (raw_status == "trial" and not trial_active) else raw_status
+    if not gating_enabled and raw_status != "suspended":
+        effective_status = "active"
+        upgrade_eligible = False
+    else:
+        effective_status = "expired" if (raw_status == "trial" and not trial_active) else raw_status
+        upgrade_eligible = raw_status != "active"
 
     return {
         "status": effective_status,
@@ -2287,7 +2303,8 @@ def get_subscription_status(
         "trialDaysLeft": salon.trial_days_left(now=now),
         "trialStartedAt": salon.trial_started_at.isoformat() if salon.trial_started_at else None,
         "trialEndsAt": effective_end.isoformat() if effective_end else None,
-        "upgradeEligible": raw_status != "active",
+        "upgradeEligible": upgrade_eligible,
+        "subscriptionGatingEnabled": gating_enabled,
         "razorpayConfigured": razorpay_service.is_configured,
         "conciergeWhatsapp": os.getenv("PLATFORM_WHATSAPP_NUMBER", ""),
         "conciergeUpiId": os.getenv("PLATFORM_UPI_ID", ""),
@@ -2446,8 +2463,12 @@ def update_salon(
 ):
     user, salon = context
 
-    # Enforce 7-day trial restriction on GSTIN / tax customization
-    is_paid = (salon.subscription_status or "").strip().lower() == "active" or is_master_admin_user(user)
+    # Enforce 7-day trial restriction on GSTIN / tax customization when gating is enabled
+    is_paid = (
+        not is_subscription_gating_enabled()
+        or (salon.subscription_status or "").strip().lower() == "active"
+        or is_master_admin_user(user)
+    )
     if not is_paid and ("gstin" in data or "autoGst" in data):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -6711,9 +6732,9 @@ async def get_whatsapp_status(
         "templates": templates,
         "lastTestedAt": salon.whatsapp_last_tested_at.isoformat() if salon.whatsapp_last_tested_at else None,
         "errorMessage": salon.whatsapp_error_message,
-        "subscriptionStatus": salon.subscription_status,
-        "canConfigure": salon.subscription_status != "trial",
-        "isTrial": salon.subscription_status == "trial",
+        "subscriptionStatus": "active" if (not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended") else salon.subscription_status,
+        "canConfigure": (not is_subscription_gating_enabled()) or (salon.subscription_status != "trial"),
+        "isTrial": is_subscription_gating_enabled() and (salon.subscription_status == "trial"),
     }
 
 
@@ -6730,8 +6751,8 @@ async def configure_whatsapp_manual(
     """
     _, salon = context
 
-    # Check trial restriction: WhatsApp credentials locked during trial
-    if salon.subscription_status == "trial":
+    # Check trial restriction: WhatsApp credentials locked during trial when gating is enabled
+    if is_subscription_gating_enabled() and salon.subscription_status == "trial":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Pro."
@@ -6864,8 +6885,8 @@ async def handle_whatsapp_embedded_signup(
     """Official Meta Embedded Signup OAuth Callback for verified WhatsApp sender."""
     _, salon = context
 
-    # Check trial restriction: WhatsApp credentials locked during trial
-    if salon.subscription_status == "trial":
+    # Check trial restriction: WhatsApp credentials locked during trial when gating is enabled
+    if is_subscription_gating_enabled() and salon.subscription_status == "trial":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Pro."
@@ -7362,7 +7383,13 @@ def _serialize_public_salon(salon: SalonModel) -> Dict[str, Any]:
 
 @router.get("/public/salons", tags=["PublicBooking"])
 def list_public_salons(db: Session = Depends(get_db)):
-    """Returns operationally entitled salons (active paid or unexpired trial) for the /book directory."""
+    """Returns operationally entitled salons (all non-suspended when trial gating is bypassed)."""
+    if not is_subscription_gating_enabled():
+        salons = db.query(SalonModel).filter(
+            func.lower(func.coalesce(SalonModel.subscription_status, "trial")) != "suspended"
+        ).all()
+        return {"salons": [_serialize_public_salon(s) for s in salons]}
+
     now = _utc_now()
     legacy_cutoff = now - timedelta(days=7)
     salons = db.query(SalonModel).filter(

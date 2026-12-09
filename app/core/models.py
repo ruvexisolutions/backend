@@ -81,7 +81,13 @@ class SalonModel(Base):
         return None
 
     def is_trial_active(self, now: Optional[datetime] = None) -> bool:
+        from .config import is_subscription_gating_enabled
+
         status_val = (self.subscription_status or "").strip().lower()
+        if status_val == "suspended":
+            return False
+        if not is_subscription_gating_enabled():
+            return True
         if status_val == "active":
             return True
         if status_val == "trial":
@@ -106,9 +112,16 @@ class SalonModel(Base):
         return max(0, delta.days)
 
     def to_dict(self):
+        from .config import is_subscription_gating_enabled
         from .security import decrypt_secret
+        status_val = (self.subscription_status or "trial").strip().lower()
         is_active = self.is_trial_active()
         days_left = self.trial_days_left()
+        effective_status = (
+            "active"
+            if (not is_subscription_gating_enabled() and status_val != "suspended")
+            else (self.subscription_status or "trial")
+        )
 
         def mask_token(t: Optional[str]) -> Optional[str]:
             if not t:
@@ -163,7 +176,7 @@ class SalonModel(Base):
             "bankName": self.bank_name or "",
             "trialStartedAt": self.trial_started_at.isoformat() if self.trial_started_at else None,
             "trialEndsAt": self.trial_ends_at.isoformat() if self.trial_ends_at else None,
-            "subscriptionStatus": self.subscription_status or "trial",
+            "subscriptionStatus": effective_status,
             "subscriptionPlan": self.subscription_plan or "free_trial",
             "isTrialActive": is_active,
             "trialDaysLeft": days_left,

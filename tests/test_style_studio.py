@@ -161,6 +161,7 @@ def test_style_studio_disabled_fails_closed(client, seed_test_data, monkeypatch)
 
 def test_style_studio_respects_entitlement_expired_and_suspended(client, db_session, seed_test_data, monkeypatch):
     monkeypatch.setenv("STYLE_STUDIO_ENABLED", "true")
+    monkeypatch.setenv("ENFORCE_SUBSCRIPTION_GATING", "true")
 
     salon_a = db_session.query(SalonModel).filter(SalonModel.id == seed_test_data["salon_a"].id).first()
     salon_a.subscription_status = "trial"
