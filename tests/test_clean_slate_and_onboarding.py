@@ -124,10 +124,44 @@ def test_clean_slate_reset_and_brand_new_salon_onboarding_e2e(tmp_path):
             r_stf = client.post(
                 "/api/v1/staff",
                 headers=headers,
-                json={"name": "Meera Nair", "role": "Senior Stylist", "phone": "+91 9845011223"},
+                json={
+                    "name": "Meera Nair",
+                    "role": "Senior Stylist",
+                    "phone": "+91 9845011223",
+                    "email": "meera@test.com",
+                    "commissionRate": 0,
+                },
             )
             assert r_stf.status_code in (200, 201), r_stf.text
-            stf_id = r_stf.json()["id"]
+            stf_data = r_stf.json()
+            stf_id = stf_data["id"]
+            assert stf_data["email"] == "meera@test.com"
+            assert stf_data["commissionRate"] == 0.0
+            assert stf_data["rating"] is None
+
+            r_stf_edit = client.put(
+                f"/api/v1/staff/{stf_id}",
+                headers=headers,
+                json={
+                    "name": "Meera Nair Updated",
+                    "phone": "+91 9845000001",
+                    "email": "meera.updated@test.com",
+                    "role": "Master Colorist",
+                    "commissionRate": 22.5,
+                    "branchId": "",
+                },
+            )
+            assert r_stf_edit.status_code == 200, r_stf_edit.text
+            edited = r_stf_edit.json()
+            assert edited["name"] == "Meera Nair Updated"
+            assert edited["phone"] == "+91 9845000001"
+            assert edited["email"] == "meera.updated@test.com"
+            assert edited["role"] == "Master Colorist"
+            assert edited["commissionRate"] == 22.5
+            assert edited["branchId"] == stf_data["branchId"]
+
+            # Revert name so appointment linkage assertion below matches cleanly
+            client.put(f"/api/v1/staff/{stf_id}", headers=headers, json={"name": "Meera Nair"})
 
             # 5. Create customer (verify no "Priya Sharma" or "@example.com" fallback!)
             r_cust = client.post(

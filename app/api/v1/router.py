@@ -1350,7 +1350,7 @@ def get_public_auth_config():
         "supabaseUrl": (
             os.getenv("SUPABASE_URL")
             or os.getenv("NEXT_PUBLIC_SUPABASE_URL")
-            or "https://jpkxwdwjrgerdqxjxesw.supabase.co"
+            or ""
         ).strip(),
         "supabaseAnonKey": (
             os.getenv("SUPABASE_ANON_KEY")
@@ -3366,22 +3366,32 @@ def create_staff(
     effective_branch_id = resolve_write_branch_id(
         user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
-    specialties = data.get("specialty") or ["Hair Specialist"]
+    raw_spec = data.get("specialty")
+    if isinstance(raw_spec, str):
+        specialties = [s.strip() for s in raw_spec.split(",") if s.strip()] or ["Hair Specialist"]
+    elif isinstance(raw_spec, list) and raw_spec:
+        specialties = [str(s).strip() for s in raw_spec if str(s).strip()] or ["Hair Specialist"]
+    else:
+        specialties = ["Hair Specialist"]
+    raw_comm = data.get("commissionRate")
+    commission_rate = float(raw_comm) if raw_comm is not None and str(raw_comm).strip() != "" else 15.0
+    raw_rating = data.get("rating")
+    rating_val = float(raw_rating) if raw_rating is not None and str(raw_rating).strip() != "" else None
     new_staff = StaffModel(
         id=f"stf_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         branch_id=effective_branch_id,
-        name=data.get("name", "New Stylist"),
-        phone=data.get("phone", ""),
-        email=data.get("email", ""),
-        role=data.get("role", "Stylist"),
-        commission_rate=float(data.get("commissionRate") or 15.0),
+        name=(data.get("name") or "New Stylist").strip(),
+        phone=(data.get("phone") or "").strip(),
+        email=(data.get("email") or "").strip().lower(),
+        role=(data.get("role") or "Stylist").strip(),
+        commission_rate=commission_rate,
         is_clocked_in=bool(data.get("isClockedIn", True)),
         clocked_in_at=(datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%I:%M %p"),
-        avatar=data.get("avatar") or "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&auto=format&fit=crop&q=80",
+        avatar=(data.get("avatar") or "").strip(),
         specialties_json=json.dumps(specialties),
         status="clocked_in",
-        rating=float(data.get("rating") or 4.9),
+        rating=rating_val,
     )
     db.add(new_staff)
     db.commit()
@@ -3405,31 +3415,77 @@ def update_staff(
         raise HTTPException(status_code=404, detail="Staff member not found")
     assert_record_branch_access(user, salon.id, member.branch_id, db)
 
-    if "branchId" in data or "branch_id" in data:
-        resolved_b = resolve_authorized_branch_id(
-            user, salon.id, data.get("branchId") or data.get("branch_id"), db
-        )
+    old_email = (member.email or "").strip().lower()
+    raw_branch = (data.get("branchId") if "branchId" in data else data.get("branch_id"))
+    if raw_branch is not None and str(raw_branch).strip() != "":
+        resolved_b = resolve_authorized_branch_id(user, salon.id, str(raw_branch).strip(), db)
         member.branch_id = resolved_b
-        if member.email:
+        if old_email:
             user_rec = db.query(UserModel).filter(
                 UserModel.salon_id == salon.id,
-                UserModel.email == member.email
+                UserModel.email.ilike(old_email)
             ).first()
             if user_rec:
                 user_rec.branch_id = resolved_b
 
     for k, v in data.items():
-        if k == "name": member.name = v
-        elif k == "phone": member.phone = v
-        elif k == "email": member.email = v
-        elif k == "role": member.role = v
-        elif k == "commissionRate": member.commission_rate = float(v)
-        elif k == "isClockedIn": member.is_clocked_in = bool(v)
-        elif k == "clockedInAt": member.clocked_in_at = str(v)
-        elif k == "status": member.status = str(v)
-        elif k == "specialty": member.specialties_json = json.dumps(v)
-        elif k == "todayRevenue": member.today_revenue = float(v)
-        elif k == "todayCommission": member.today_commission = float(v)
+        if k == "name" and v is not None:
+            clean_name = str(v).strip()
+            if clean_name:
+                member.name = clean_name
+        elif k == "phone" and v is not None:
+            member.phone = str(v).strip()
+        elif k == "email" and v is not None:
+            member.email = str(v).strip().lower()
+        elif k == "role" and v is not None:
+            clean_role = str(v).strip()
+            if clean_role:
+                member.role = clean_role
+        elif k == "commissionRate" and v is not None and str(v).strip() != "":
+            member.commission_rate = float(v)
+        elif k == "isClockedIn" and v is not None:
+            member.is_clocked_in = bool(v)
+        elif k == "isActive" and v is not None:
+            member.is_active = bool(v)
+        elif k == "clockedInAt" and v is not None:
+            member.clocked_in_at = str(v)
+        elif k == "status" and v is not None:
+            member.status = str(v)
+        elif k == "avatar" and v is not None:
+            member.avatar = str(v).strip()
+        elif k == "specialty" and v is not None:
+            if isinstance(v, str):
+                specs = [s.strip() for s in v.split(",") if s.strip()]
+            elif isinstance(v, list):
+                specs = [str(s).strip() for s in v if str(s).strip()]
+            else:
+                specs = []
+            member.specialties_json = json.dumps(specs)
+        elif k == "todayRevenue" and v is not None:
+            member.today_revenue = float(v)
+        elif k == "todayCommission" and v is not None:
+            member.today_commission = float(v)
+
+    # Keep linked non-manager login account contact info synchronized when staff is edited
+    _mgr_roles = ("SALON_MANAGER", "OWNER", "MANAGER", "ADMIN", "MASTER_ADMIN")
+    if old_email:
+        linked_user = db.query(UserModel).filter(
+            UserModel.salon_id == salon.id,
+            UserModel.email.ilike(old_email),
+            ~func.upper(func.coalesce(UserModel.role, "")).in_(_mgr_roles),
+        ).first()
+        if linked_user:
+            if "name" in data and member.name:
+                linked_user.name = member.name
+            if "phone" in data:
+                linked_user.phone = member.phone
+            if "email" in data and member.email and member.email != old_email:
+                email_taken = db.query(UserModel).filter(
+                    UserModel.email.ilike(member.email),
+                    UserModel.id != linked_user.id,
+                ).first()
+                if not email_taken:
+                    linked_user.email = member.email
 
     db.commit()
     db.refresh(member)
@@ -6892,13 +6948,19 @@ async def handle_whatsapp_embedded_signup(
             detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Pro."
         )
 
-    code = data.get("code")
+    code = str(data.get("code") or "").strip()
     waba_id = data.get("wabaId") or data.get("waba_id")
     phone_number_id = data.get("phoneNumberId") or data.get("phone_number_id")
     display_number = data.get("displayNumber") or data.get("phone")
     verified_name = data.get("verifiedName") or data.get("businessName")
 
-    token_exchange = await whatsapp_service.exchange_embedded_signup_code(code or "simulated_code_xyz")
+    if not code:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Meta authorization code is required from Embedded Signup session."
+        )
+
+    token_exchange = await whatsapp_service.exchange_embedded_signup_code(code)
     access_token = token_exchange.get("access_token")
 
     if not access_token:

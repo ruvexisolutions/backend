@@ -465,7 +465,7 @@ class StaffModel(Base):
     avatar = Column(String(512), default="")
     specialties_json = Column(Text, default='["Hair Specialist"]')
     status = Column(String(32), default="clocked_in")
-    rating = Column(Float, default=4.9)
+    rating = Column(Float, default=None, nullable=True)
 
     def to_dict(self):
         specialty = ["Hair Specialist"]

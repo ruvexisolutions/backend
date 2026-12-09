@@ -134,6 +134,7 @@ def seed_test_data(db_session):
         "email": mgr_a.email,
         "role": mgr_a.role,
         "salon_id": salon_a.id,
+        "tv": 1,
     })
 
     token_rec_a = create_access_token({
@@ -141,6 +142,7 @@ def seed_test_data(db_session):
         "email": rec_a.email,
         "role": rec_a.role,
         "salon_id": salon_a.id,
+        "tv": 1,
     })
 
     token_mgr_b = create_access_token({
@@ -148,6 +150,7 @@ def seed_test_data(db_session):
         "email": mgr_b.email,
         "role": mgr_b.role,
         "salon_id": salon_b.id,
+        "tv": 1,
     })
 
     return {
