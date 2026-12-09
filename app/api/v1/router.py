@@ -3300,43 +3300,33 @@ def delete_inventory(
 # ============================================================================
 @router.get("/appointments", tags=["Appointments"])
 def get_appointments(
+    branch_id: Optional[str] = Query(None),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
     user, salon = context
-    raw_role = (user.role or "").upper()
-    is_admin = is_master_admin_user(user) or raw_role in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER")
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
 
-    if not is_admin:
-        assigned_branch = user.branch_id
-        if not assigned_branch:
-            staff_rec = db.query(StaffModel).filter(
-                StaffModel.salon_id == salon.id,
-                StaffModel.email.ilike(user.email)
-            ).first()
-            if staff_rec and staff_rec.branch_id:
-                assigned_branch = staff_rec.branch_id
+    if effective_branch_id:
+        br_obj = db.query(BranchModel).filter(
+            BranchModel.salon_id == salon.id,
+            (BranchModel.id == effective_branch_id) | (BranchModel.name.ilike(effective_branch_id))
+        ).first()
+        allowed_bids = {effective_branch_id}
+        if br_obj:
+            allowed_bids.add(br_obj.id)
+            allowed_bids.add(br_obj.name)
 
-        if assigned_branch:
-            br_obj = db.query(BranchModel).filter(
-                BranchModel.salon_id == salon.id,
-                (BranchModel.id == assigned_branch) | (BranchModel.name.ilike(assigned_branch))
-            ).first()
-            allowed_bids = {assigned_branch}
-            if br_obj:
-                allowed_bids.add(br_obj.id)
-                allowed_bids.add(br_obj.name)
-
-            appointments = (
-                db.query(AppointmentModel)
-                .filter(
-                    AppointmentModel.salon_id == salon.id,
-                    AppointmentModel.branch_id.in_(allowed_bids),
-                )
-                .order_by(AppointmentModel.id.desc())
-                .all()
+        appointments = (
+            db.query(AppointmentModel)
+            .filter(
+                AppointmentModel.salon_id == salon.id,
+                AppointmentModel.branch_id.in_(allowed_bids),
             )
-            return [a.to_dict() for a in appointments]
+            .order_by(AppointmentModel.id.desc())
+            .all()
+        )
+        return [a.to_dict() for a in appointments]
 
     appointments = (
         db.query(AppointmentModel)
@@ -3356,7 +3346,15 @@ def create_appointment(
     user, salon = context
     effective_branch_id = resolve_authorized_branch_id(
         user, salon.id, data.get("branchId") or data.get("branch_id"), db
-    ) or "Flagship"
+    )
+    if not effective_branch_id:
+        primary_branch = (
+            db.query(BranchModel)
+            .filter(BranchModel.salon_id == salon.id)
+            .order_by(BranchModel.created_at.asc())
+            .first()
+        )
+        effective_branch_id = primary_branch.id if primary_branch else "Flagship"
     req_cust_id = data.get("customerId")
     if req_cust_id and not str(req_cust_id).startswith("tmp_") and str(req_cust_id) != "cst_walkin":
         cust_rec = db.query(CustomerModel).filter(
@@ -7021,11 +7019,14 @@ def _check_and_assign_appointment_slot(
         AppointmentModel.date == date_val,
     )
     if branch_id:
-        day_query = day_query.filter(
-            (AppointmentModel.branch_id == branch_id)
-            | (AppointmentModel.branch_id == None)
-            | (AppointmentModel.branch_id == "")
-        )
+        if branch_id == "Flagship":
+            day_query = day_query.filter(
+                (AppointmentModel.branch_id == branch_id)
+                | (AppointmentModel.branch_id == None)
+                | (AppointmentModel.branch_id == "")
+            )
+        else:
+            day_query = day_query.filter(AppointmentModel.branch_id == branch_id)
     day_appts = apply_for_update(day_query, db).all()
 
     overlapping_appts = []
