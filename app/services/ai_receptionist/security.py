@@ -101,5 +101,5 @@ def assert_staff_conversation_access(
     elif not is_manager_or_admin(user):
         # Receptionist locked to a branch cannot view unassigned salon-wide conversations
         from app.api.v1.router import resolve_user_branch_id
-        if resolve_user_branch_id(user):
+        if resolve_user_branch_id(user, salon_id, db):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Branch-scoped staff cannot access unassigned conversations.")

@@ -561,21 +561,35 @@ def is_manager_or_admin(user: UserModel) -> bool:
     return is_master_admin_user(user) or role in ("SALON_MANAGER", "OWNER", "MANAGER", "ADMIN")
 
 
+def _get_primary_branch_id(salon_id: str, db: Session) -> Optional[str]:
+    first_branch = (
+        db.query(BranchModel)
+        .filter(BranchModel.salon_id == salon_id)
+        .order_by(BranchModel.created_at.asc())
+        .first()
+    )
+    return first_branch.id if first_branch else None
+
+
 def resolve_user_branch_id(user: UserModel, salon_id: str, db: Session) -> Optional[str]:
     """
     Returns the caller's assigned branch ID if branch-scoped, or None if salon-wide.
     Never trusts client-supplied branch headers or query params as proof of assignment.
+    For non-managers/receptionists without an explicit branch_id in a salon that has branches,
+    defaults to the salon's primary branch so they never gain cross-branch access.
     """
     assigned = (getattr(user, "branch_id", None) or "").strip()
     if assigned:
         return assigned
-    if not is_manager_or_admin(user) and user.email:
-        staff_rec = db.query(StaffModel).filter(
-            StaffModel.salon_id == salon_id,
-            StaffModel.email.ilike(user.email.strip()),
-        ).first()
-        if staff_rec and (staff_rec.branch_id or "").strip():
-            return staff_rec.branch_id.strip()
+    if not is_manager_or_admin(user):
+        if user.email:
+            staff_rec = db.query(StaffModel).filter(
+                StaffModel.salon_id == salon_id,
+                StaffModel.email.ilike(user.email.strip()),
+            ).first()
+            if staff_rec and (staff_rec.branch_id or "").strip():
+                return staff_rec.branch_id.strip()
+        return _get_primary_branch_id(salon_id, db)
     return None
 
 
@@ -606,19 +620,35 @@ def resolve_authorized_branch_id(
         return assigned
 
     if req:
-        if req != "Flagship":
-            branch_obj = db.query(BranchModel).filter(
-                BranchModel.id == req,
-                BranchModel.salon_id == salon_id,
-            ).first()
-            if not branch_obj:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid branch ID for this salon.",
-                )
-        return req
+        branch_obj = db.query(BranchModel).filter(
+            BranchModel.id == req,
+            BranchModel.salon_id == salon_id,
+        ).first()
+        if not branch_obj:
+            if req == "Flagship" and not _get_primary_branch_id(salon_id, db):
+                return "Flagship"
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid branch ID for this salon.",
+            )
+        return branch_obj.id
 
     return None
+
+
+def resolve_write_branch_id(
+    user: UserModel,
+    salon_id: str,
+    requested_branch_id: Optional[str],
+    db: Session,
+    *,
+    fallback: str = "",
+) -> str:
+    """Resolves a target branch ID for record creation, defaulting to primary branch when salon has branches."""
+    resolved = resolve_authorized_branch_id(user, salon_id, requested_branch_id, db)
+    if resolved:
+        return resolved
+    return _get_primary_branch_id(salon_id, db) or fallback
 
 
 def assert_record_branch_access(
@@ -696,10 +726,11 @@ def serialize_inventory_for_role(item: InventoryModel, user: UserModel) -> Dict[
 # ============================================================================
 @router.get("/bootstrap", tags=["Sync"])
 def get_bootstrap_data(
+    branch_id: Optional[str] = Query(None),
     context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
     db: Session = Depends(get_db)
 ):
-    """Loads all operational state for the caller's authorized salon."""
+    """Loads operational state for the caller's authorized salon (optionally scoped to branch_id)."""
     user, salon = context
 
     salon_id = salon.id
@@ -737,14 +768,16 @@ def get_bootstrap_data(
                 db.rollback()
                 print(f"[OLG Bootstrap Seed Notice] {ex}")
 
-    auth_branch_id = resolve_user_branch_id(user, salon_id, db)
+    auth_branch_id = resolve_authorized_branch_id(user, salon_id, branch_id, db)
 
     customers_q = db.query(CustomerModel).filter(CustomerModel.salon_id == salon_id).all()
-    customers = [c.to_dict() for c in filter_branch_scoped_records(customers_q, auth_branch_id)]
+    filtered_customers = filter_branch_scoped_records(customers_q, auth_branch_id)
+    customers = [c.to_dict() for c in filtered_customers]
     services_query = db.query(ServiceModel).filter(ServiceModel.salon_id == salon_id).all()
-    services = [s.to_dict() for s in services_query]
+    services = [s.to_dict(branch_id=auth_branch_id) for s in services_query]
     staff_q = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
-    staff = [serialize_staff_for_role(st, user) for st in filter_branch_scoped_records(staff_q, auth_branch_id)]
+    filtered_staff = filter_branch_scoped_records(staff_q, auth_branch_id)
+    staff = [serialize_staff_for_role(st, user) for st in filtered_staff]
     inventory = [
         serialize_inventory_for_role(i, user)
         for i in db.query(InventoryModel).filter(InventoryModel.salon_id == salon_id).all()
@@ -763,8 +796,29 @@ def get_bootstrap_data(
         .all()
     )
     invoices = [inv.to_dict() for inv in filter_branch_scoped_records(invoices_q, auth_branch_id)]
-    followups = [flw.to_dict() for flw in db.query(FollowUpModel).filter(FollowUpModel.salon_id == salon_id).all()]
-    feedbacks = [fb.to_dict() for fb in db.query(FeedbackModel).filter(FeedbackModel.salon_id == salon_id).all()]
+
+    all_followups = db.query(FollowUpModel).filter(FollowUpModel.salon_id == salon_id).all()
+    all_feedbacks = db.query(FeedbackModel).filter(FeedbackModel.salon_id == salon_id).all()
+    if auth_branch_id:
+        branch_cust_ids = {c.id for c in filtered_customers}
+        branch_staff_names = {st.name.strip().lower() for st in filtered_staff if st.name}
+        all_salon_cust_ids = {c.id for c in customers_q}
+        followups = [
+            flw.to_dict()
+            for flw in all_followups
+            if (not flw.customer_id or flw.customer_id not in all_salon_cust_ids or flw.customer_id in branch_cust_ids)
+        ]
+        feedbacks = [
+            fb.to_dict()
+            for fb in all_feedbacks
+            if (
+                (not fb.customer_id or fb.customer_id not in all_salon_cust_ids or fb.customer_id in branch_cust_ids)
+                and (not getattr(fb, "staff_name", None) or fb.staff_name.strip().lower() in branch_staff_names)
+            )
+        ]
+    else:
+        followups = [flw.to_dict() for flw in all_followups]
+        feedbacks = [fb.to_dict() for fb in all_feedbacks]
 
     return {
         "salon": serialize_salon_for_role(salon, user),
@@ -1559,6 +1613,8 @@ def create_receptionist_invitation(
         branch_id = manager_branch_id
 
     branch_name = None
+    if not branch_id:
+        branch_id = _get_primary_branch_id(salon.id, db)
     if branch_id:
         branch_obj = db.query(BranchModel).filter(
             BranchModel.id == branch_id,
@@ -2317,7 +2373,12 @@ def create_branch(
     context: tuple[UserModel, SalonModel] = Depends(require_paid_manager),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    if resolve_user_branch_id(user, salon.id, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers cannot create new branches.",
+        )
 
     branch_code = (data.get("code") or "").strip().upper()
     if not branch_code:
@@ -2439,8 +2500,8 @@ def create_customer(
     db: Session = Depends(get_db)
 ):
     user, salon = context
-    effective_branch_id = resolve_authorized_branch_id(
-        user, salon.id, data.get("branchId") or data.get("branch_id"), db
+    effective_branch_id = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
     phone_input = str(data.get("phone", "")).strip()
     digits = "".join(filter(str.isdigit, phone_input))
@@ -2501,16 +2562,19 @@ def create_customer(
 
 @router.get("/customers/export", tags=["Customers"])
 def export_customers(
+    branch_id: Optional[str] = Query(None),
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
-    """Exports all salon client profiles as CSV format for reporting or backup."""
+    """Exports salon client profiles as CSV format for reporting or backup (branch-scoped when applicable)."""
     import io
     import csv
     from fastapi.responses import Response
 
-    _, salon = context
+    user, salon = context
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     customers = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+    customers = filter_branch_scoped_records(customers, effective_branch_id)
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -2534,15 +2598,19 @@ def import_customers(
     db: Session = Depends(get_db)
 ):
     """Bulk imports client profiles with phone duplicate detection and optional merge strategy."""
-    _, salon = context
+    user, salon = context
     duplicate_strategy = "skip"
+    req_branch_id = None
     if isinstance(payload, list):
         clients_list = payload
     elif isinstance(payload, dict):
         clients_list = payload.get("customers", [])
         duplicate_strategy = payload.get("duplicateStrategy", "skip").lower()
+        req_branch_id = payload.get("branchId") or payload.get("branch_id")
     else:
         clients_list = []
+
+    effective_branch_id = resolve_write_branch_id(user, salon.id, req_branch_id, db, fallback="")
 
     if len(clients_list) > 1000:
         raise HTTPException(status_code=400, detail="Maximum 1,000 clients per import batch.")
@@ -2570,6 +2638,10 @@ def import_customers(
 
         if existing:
             if duplicate_strategy == "merge":
+                assigned_branch = resolve_user_branch_id(user, salon.id, db)
+                if assigned_branch and (existing.branch_id or "").strip() != assigned_branch:
+                    skipped_count += 1
+                    continue
                 if itm.get("email") and not existing.email:
                     existing.email = str(itm.get("email")).strip()
                 if itm.get("gender") and (not existing.gender or existing.gender == "unisex"):
@@ -2592,6 +2664,7 @@ def import_customers(
         cst = CustomerModel(
             id=f"cst_{uuid.uuid4().hex[:12]}",
             salon_id=salon.id,
+            branch_id=effective_branch_id,
             name=name,
             phone=raw_phone if len(raw_phone) <= 15 else phone_normalized,
             email=str(itm.get("email") or "").strip(),
@@ -2902,9 +2975,10 @@ def get_services(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     services = db.query(ServiceModel).filter(ServiceModel.salon_id == salon.id).all()
-    return [s.to_dict(branch_id=branch_id) for s in services]
+    return [s.to_dict(branch_id=effective_branch_id) for s in services]
 
 
 @router.post("/services", tags=["Services"])
@@ -2913,8 +2987,14 @@ def create_service(
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
-    branch_id = str(data.get("branchId") or "").strip()
+    user, salon = context
+    if resolve_user_branch_id(user, salon.id, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers cannot create salon-wide catalog services.",
+        )
+    req_branch_id = str(data.get("branchId") or data.get("branch_id") or "").strip()
+    branch_id = resolve_authorized_branch_id(user, salon.id, req_branch_id, db) or ""
     base_price = float(data.get("price") or 0.0)
     bp_json = json.dumps({branch_id: base_price}) if branch_id else "{}"
     service = ServiceModel(
@@ -2949,7 +3029,7 @@ def update_service(
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
     service = db.query(ServiceModel).filter(
         ServiceModel.id == service_id,
         ServiceModel.salon_id == salon.id
@@ -2957,7 +3037,18 @@ def update_service(
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
 
-    branch_id = str(data.get("branchId") or "").strip()
+    assigned_branch = resolve_user_branch_id(user, salon.id, db)
+    req_branch_id = str(data.get("branchId") or data.get("branch_id") or "").strip()
+    if assigned_branch:
+        # Branch-scoped manager can only update pricing for their assigned branch
+        if req_branch_id and req_branch_id != assigned_branch:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access restricted: you are only authorized for your assigned branch.")
+        non_price_keys = {k for k in data.keys() if k not in ("price", "branchId", "branch_id")}
+        if non_price_keys:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Branch-scoped managers can only adjust branch pricing for existing services.")
+        branch_id = assigned_branch
+    else:
+        branch_id = resolve_authorized_branch_id(user, salon.id, req_branch_id, db) or ""
 
     for k, v in data.items():
         if k == "name": service.name = v
@@ -2993,7 +3084,12 @@ def delete_service(
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    if resolve_user_branch_id(user, salon.id, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers cannot delete salon-wide services.",
+        )
     service = db.query(ServiceModel).filter(
         ServiceModel.id == service_id,
         ServiceModel.salon_id == salon.id
@@ -3028,8 +3124,8 @@ def create_staff(
     db: Session = Depends(get_db)
 ):
     user, salon = context
-    effective_branch_id = resolve_authorized_branch_id(
-        user, salon.id, data.get("branchId") or data.get("branch_id"), db
+    effective_branch_id = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
     specialties = data.get("specialty") or ["Hair Specialist"]
     new_staff = StaffModel(
@@ -3344,8 +3440,8 @@ def create_appointment(
     db: Session = Depends(get_db)
 ):
     user, salon = context
-    effective_branch_id = resolve_authorized_branch_id(
-        user, salon.id, data.get("branchId") or data.get("branch_id"), db
+    effective_branch_id = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
     if not effective_branch_id:
         primary_branch = (
@@ -3468,7 +3564,7 @@ def update_appointment(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    """Full appointment reschedule & details update."""
+    """Full appointment reschedule & details update with slot/chair/staff validation."""
     user, salon = context
     apt = db.query(AppointmentModel).filter(
         AppointmentModel.id == appointment_id,
@@ -3478,18 +3574,64 @@ def update_appointment(
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
 
-    if "date" in data: apt.date = data["date"]
-    if "startTime" in data: apt.start_time = data["startTime"]
-    if "endTime" in data: apt.end_time = data["endTime"]
-    if "time" in data: apt.time = data["time"]
-    if "staffId" in data: apt.staff_id = data["staffId"]
-    if "staffName" in data: apt.staff_name = data["staffName"]
+    target_branch_id = apt.branch_id
+    if data.get("branchId") or data.get("branch_id"):
+        target_branch_id = resolve_authorized_branch_id(
+            user, salon.id, data.get("branchId") or data.get("branch_id"), db
+        ) or apt.branch_id
+
+    new_date = str(data.get("date") or apt.date or "").strip()
+    raw_start = str(data.get("startTime") or data.get("time") or apt.start_time or apt.time or "11:00").strip()
+    start_mins = parse_time_to_minutes(raw_start)
+    start_time_val = minutes_to_24h(start_mins)
+    duration_val = int(data.get("duration") or data.get("durationMinutes") or apt.duration_minutes or 45)
+    if data.get("endTime"):
+        end_mins = parse_time_to_minutes(str(data["endTime"]))
+    elif any(k in data for k in ("startTime", "time", "duration", "durationMinutes")) or not apt.end_time:
+        end_mins = start_mins + duration_val
+    else:
+        end_mins = parse_time_to_minutes(str(apt.end_time))
+    end_time_val = minutes_to_24h(end_mins)
+
+    new_status = str(data.get("status") if "status" in data else (apt.status or "confirmed"))
+    req_staff_id = str(data.get("staffId") if "staffId" in data else (apt.staff_id or ""))
+    req_staff_name = str(data.get("staffName") if "staffName" in data else (apt.staff_name or ""))
+
+    if normalize_appt_status(new_status) in ("confirmed", "in_service", "scheduled"):
+        assigned_staff_id, assigned_staff_name = _check_and_assign_appointment_slot(
+            db,
+            salon,
+            date_val=new_date,
+            start_mins=start_mins,
+            end_mins=end_mins,
+            raw_start=raw_start,
+            staff_id_val=req_staff_id,
+            staff_name_val=req_staff_name,
+            branch_id=target_branch_id if target_branch_id and target_branch_id != "Flagship" else None,
+            allow_double_booking=bool(data.get("allowDoubleBooking", False)),
+            exclude_appointment_id=apt.id,
+        )
+        apt.staff_id = assigned_staff_id
+        apt.staff_name = assigned_staff_name
+    else:
+        if "staffId" in data: apt.staff_id = req_staff_id
+        if "staffName" in data: apt.staff_name = req_staff_name
+
+    apt.branch_id = target_branch_id
+    if "date" in data: apt.date = new_date
+    if any(k in data for k in ("startTime", "time", "endTime", "duration", "durationMinutes")):
+        apt.start_time = start_time_val
+        apt.end_time = end_time_val
+        apt.duration_minutes = duration_val
+        if "time" in data:
+            apt.time = data["time"]
+        elif "startTime" in data:
+            apt.time = start_time_val
     if "chairNumber" in data: apt.chair_number = int(data["chairNumber"])
     if "serviceId" in data: apt.service_id = data["serviceId"]
     if "serviceName" in data: apt.service_name = data["serviceName"]
-    if "durationMinutes" in data: apt.duration_minutes = int(data["durationMinutes"])
     if "price" in data: apt.price = float(data["price"])
-    if "status" in data: apt.status = data["status"]
+    if "status" in data: apt.status = new_status
     if "notes" in data: apt.notes = data["notes"]
 
     db.commit()
@@ -3513,6 +3655,29 @@ def update_appointment_status(
     if not apt:
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
+
+    was_active = normalize_appt_status(apt.status) in ("confirmed", "in_service", "scheduled")
+    will_be_active = normalize_appt_status(status_val) in ("confirmed", "in_service", "scheduled")
+    if not was_active and will_be_active and not bool(payload.get("allowDoubleBooking", False)):
+        start_mins = parse_time_to_minutes(apt.start_time or apt.time or "11:00")
+        end_mins = (
+            parse_time_to_minutes(apt.end_time)
+            if apt.end_time
+            else (start_mins + int(apt.duration_minutes or 45))
+        )
+        _check_and_assign_appointment_slot(
+            db,
+            salon,
+            date_val=apt.date,
+            start_mins=start_mins,
+            end_mins=end_mins,
+            raw_start=apt.time or apt.start_time or "11:00",
+            staff_id_val=apt.staff_id or "",
+            staff_name_val=apt.staff_name or "",
+            branch_id=apt.branch_id if apt.branch_id and apt.branch_id != "Flagship" else None,
+            allow_double_booking=False,
+            exclude_appointment_id=apt.id,
+        )
 
     apt.status = status_val
     if "chairNumber" in payload:
@@ -3589,9 +3754,9 @@ def create_invoice(
     """
     user, salon = context
     salon_id = salon.id
-    effective_branch_id = resolve_authorized_branch_id(
-        user, salon_id, data.get("branchId") or data.get("branch_id"), db
-    ) or ""
+    effective_branch_id = resolve_write_branch_id(
+        user, salon_id, data.get("branchId") or data.get("branch_id"), db, fallback=""
+    )
 
     idempotency_key = (
         request.headers.get("Idempotency-Key") or data.get("idempotencyKey") or ""
@@ -3681,7 +3846,12 @@ def create_invoice(
                     status_code=404,
                     detail=f"Service '{item_id or item_name}' not found in this salon's catalog."
                 )
-            unit_price_dec = quantize_money(to_decimal(srv.price, "0.00"))
+            srv_price = (
+                srv.get_branch_prices().get(effective_branch_id, srv.price)
+                if effective_branch_id
+                else srv.price
+            )
+            unit_price_dec = quantize_money(to_decimal(srv_price, "0.00"))
             if srv.material_item_id:
                 stock_item = apply_for_update(
                     db.query(InventoryModel).filter(
@@ -4590,12 +4760,12 @@ def get_payment_settings(
     Receptionists can view salon UPI and cash configuration for checkout.
     If branchId is provided, also returns branch-specific UPI override info.
     """
-    _, salon = context
-    # Resolve branch if provided
+    user, salon = context
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     _settings_branch = None
-    if branch_id:
+    if effective_branch_id:
         _settings_branch = db.query(BranchModel).filter(
-            BranchModel.id == branch_id,
+            BranchModel.id == effective_branch_id,
             BranchModel.salon_id == salon.id
         ).first()
     eff_vpa, eff_payee = _resolve_upi(_settings_branch, salon)
@@ -4631,10 +4801,15 @@ def update_payment_settings(
     Validates UPI VPA format, toggles Cash and UPI availability.
     Strictly tenant-isolated. Receptionists are rejected with 403 Forbidden.
     """
-    _, salon = context
+    user, salon = context
 
     # Branch-scoped UPI update
-    _target_branch_id = str(payload.get("branchId") or "").strip()
+    assigned_branch = resolve_user_branch_id(user, salon.id, db)
+    _target_branch_id = str(payload.get("branchId") or payload.get("branch_id") or "").strip()
+    if assigned_branch:
+        if _target_branch_id and _target_branch_id != assigned_branch:
+            raise HTTPException(status_code=403, detail="Access restricted: you are only authorized for your assigned branch.")
+        _target_branch_id = assigned_branch
     _target_branch = None
     if _target_branch_id:
         _target_branch = db.query(BranchModel).filter(
@@ -4643,6 +4818,8 @@ def update_payment_settings(
         ).first()
         if not _target_branch:
             raise HTTPException(status_code=404, detail="Branch not found or does not belong to this salon.")
+    elif assigned_branch:
+        raise HTTPException(status_code=403, detail="Branch-scoped managers cannot modify salon-wide payment settings.")
 
     if _target_branch:
         # Update branch UPI only
@@ -4758,14 +4935,44 @@ def generate_upi_qr(
     Recalculates or validates invoice totals server-side.
     Supports per-branch UPI: pass branchId in payload to use branch UPI (falls back to salon UPI).
     """
-    _, salon = context
+    user, salon = context
 
-    # Resolve branch UPI if branchId provided
-    _qr_branch_id = str(payload.get("branchId") or "").strip()
+    invoice_id = payload.get("invoiceId")
+    invoice_number = payload.get("invoiceNumber")
+    amount = 0.0
+    invoice_obj = None
+
+    if invoice_id:
+        invoice_obj = db.query(InvoiceModel).filter(
+            InvoiceModel.id == invoice_id,
+            InvoiceModel.salon_id == salon.id
+        ).first()
+        if not invoice_obj:
+            raise HTTPException(status_code=404, detail="Invoice not found")
+        assert_record_branch_access(user, salon.id, invoice_obj.branch_id, db)
+        amount = invoice_obj.grand_total
+        invoice_number = invoice_obj.invoice_number
+    elif invoice_number:
+        invoice_obj = db.query(InvoiceModel).filter(
+            InvoiceModel.invoice_number == invoice_number,
+            InvoiceModel.salon_id == salon.id
+        ).first()
+        if invoice_obj:
+            assert_record_branch_access(user, salon.id, invoice_obj.branch_id, db)
+            amount = invoice_obj.grand_total
+        else:
+            amount = float(payload.get("amount") or 0.0)
+    else:
+        amount = float(payload.get("amount") or 0.0)
+
+    req_qr_branch_id = str(payload.get("branchId") or payload.get("branch_id") or "").strip()
+    if not req_qr_branch_id and invoice_obj and invoice_obj.branch_id:
+        req_qr_branch_id = invoice_obj.branch_id
+    eff_qr_branch_id = resolve_authorized_branch_id(user, salon.id, req_qr_branch_id or None, db)
     _qr_branch = db.query(BranchModel).filter(
-        BranchModel.id == _qr_branch_id,
+        BranchModel.id == eff_qr_branch_id,
         BranchModel.salon_id == salon.id
-    ).first() if _qr_branch_id else None
+    ).first() if eff_qr_branch_id else None
     payee_vpa, payee_name = _resolve_upi(_qr_branch, salon)
 
     if not payee_vpa:
@@ -4773,31 +4980,6 @@ def generate_upi_qr(
             status_code=400,
             detail="UPI payments are currently disabled or not configured for this salon. Please select Cash or configure UPI in Salon Settings."
         )
-
-    invoice_id = payload.get("invoiceId")
-    invoice_number = payload.get("invoiceNumber")
-    amount = 0.0
-
-    if invoice_id:
-        invoice = db.query(InvoiceModel).filter(
-            InvoiceModel.id == invoice_id,
-            InvoiceModel.salon_id == salon.id
-        ).first()
-        if not invoice:
-            raise HTTPException(status_code=404, detail="Invoice not found")
-        amount = invoice.grand_total
-        invoice_number = invoice.invoice_number
-    elif invoice_number:
-        invoice = db.query(InvoiceModel).filter(
-            InvoiceModel.invoice_number == invoice_number,
-            InvoiceModel.salon_id == salon.id
-        ).first()
-        if invoice:
-            amount = invoice.grand_total
-        else:
-            amount = float(payload.get("amount") or 0.0)
-    else:
-        amount = float(payload.get("amount") or 0.0)
 
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Payable amount must be greater than zero.")
@@ -5190,7 +5372,7 @@ def get_invoice_payments(
     Returns audit trail of payments recorded for a specific invoice.
     Tenant-isolated.
     """
-    _, salon = context
+    user, salon = context
     invoice = db.query(InvoiceModel).filter(
         InvoiceModel.id == invoice_id,
         InvoiceModel.salon_id == salon.id
@@ -5198,6 +5380,7 @@ def get_invoice_payments(
 
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    assert_record_branch_access(user, salon.id, invoice.branch_id, db)
 
     payments = db.query(PaymentModel).filter(
         PaymentModel.invoice_id == invoice.id,
@@ -5345,10 +5528,23 @@ def get_reports_summary(
     customers = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
     feedbacks = db.query(FeedbackModel).filter(FeedbackModel.salon_id == salon.id).all()
 
+    all_customers = customers
     if effective_branch_id:
-        all_invoices = [i for i in all_invoices if not i.branch_id or i.branch_id == effective_branch_id]
-        all_expenses = [e for e in all_expenses if not e.branch_id or e.branch_id == effective_branch_id]
-        appointments = [a for a in appointments if not a.branch_id or a.branch_id == effective_branch_id]
+        all_invoices = filter_branch_scoped_records(all_invoices, effective_branch_id)
+        all_expenses = filter_branch_scoped_records(all_expenses, effective_branch_id)
+        appointments = filter_branch_scoped_records(appointments, effective_branch_id)
+        staff_members = filter_branch_scoped_records(staff_members, effective_branch_id)
+        customers = filter_branch_scoped_records(customers, effective_branch_id)
+        branch_cust_ids = {c.id for c in customers}
+        all_salon_cust_ids = {c.id for c in all_customers}
+        branch_staff_names = {st.name.strip().lower() for st in staff_members if st.name}
+        feedbacks = [
+            fb for fb in feedbacks
+            if (
+                (not fb.customer_id or fb.customer_id not in all_salon_cust_ids or fb.customer_id in branch_cust_ids)
+                and (not getattr(fb, "staff_name", None) or fb.staff_name.strip().lower() in branch_staff_names)
+            )
+        ]
 
     now = datetime.utcnow()
     range_key = str(range_filter or "month").lower()
@@ -5374,13 +5570,22 @@ def get_reports_summary(
                 continue
         return None
 
+    start_bound = parse_iso_dt(start_date) if start_date else None
+    end_bound = parse_iso_dt(end_date) if end_date else None
+    if end_bound and len(str(end_date or "").strip()) <= 10:
+        end_bound = end_bound.replace(hour=23, minute=59, second=59, microsecond=999999)
+
     def in_window(dt_val: Any) -> bool:
-        if not cutoff:
-            return True
         parsed = parse_iso_dt(dt_val)
         if not parsed:
-            return True
-        return parsed >= cutoff
+            return not (cutoff or start_bound or end_bound)
+        if start_bound and parsed < start_bound:
+            return False
+        if end_bound and parsed > end_bound:
+            return False
+        if not start_bound and not end_bound and cutoff and parsed < cutoff:
+            return False
+        return True
 
     invoices = [i for i in all_invoices if in_window(i.paid_at or i.created_at)]
     expenses = [e for e in all_expenses if in_window(e.date)]
@@ -5800,7 +6005,7 @@ def get_expenses(
     effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     query = db.query(ExpenseModel).filter(ExpenseModel.salon_id == salon.id)
     if effective_branch_id:
-        query = query.filter((ExpenseModel.branch_id == effective_branch_id) | (ExpenseModel.branch_id == "") | (ExpenseModel.branch_id.is_(None)))
+        query = query.filter(ExpenseModel.branch_id == effective_branch_id)
     expenses = query.order_by(ExpenseModel.id.desc()).all()
     return [e.to_dict() for e in expenses]
 
@@ -5813,8 +6018,8 @@ def create_expense(
 ):
     """Records a salon floor operational expense."""
     user, salon = context
-    effective_branch_id = resolve_authorized_branch_id(
-        user, salon.id, data.get("branchId") or data.get("branch_id"), db
+    effective_branch_id = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     ) or ""
     title = str(data.get("title", "")).strip()
     amount = float(data.get("amount") or 0.0)
@@ -6084,22 +6289,26 @@ def poll_payment_status_without_webhook(
     If `invoice_id` is passed and gateway confirms paid, settles the invoice idempotently.
     """
     user, salon = context
-    poll_res = razorpay_service.poll_payment_status(reference_id)
-
-    if poll_res.get("paid") and invoice_id:
+    inv = None
+    if invoice_id:
         inv = db.query(InvoiceModel).filter(
             InvoiceModel.id == invoice_id,
             InvoiceModel.salon_id == salon.id
         ).first()
-        if inv and inv.status != "paid":
-            inv.status = "paid"
-            inv.payment_method = "UPI / Gateway Verified"
-            inv.payment_reference = poll_res.get("utr") or poll_res.get("payment_id") or reference_id
-            inv.amount_received = inv.grand_total
-            inv.paid_at = datetime.utcnow()
-            inv.verified_by_user_id = user.id
-            inv.verified_by_name = f"Gateway Poll ({user.name})"
-            db.commit()
+        if inv:
+            assert_record_branch_access(user, salon.id, inv.branch_id, db)
+
+    poll_res = razorpay_service.poll_payment_status(reference_id)
+
+    if poll_res.get("paid") and inv and inv.status != "paid":
+        inv.status = "paid"
+        inv.payment_method = "UPI / Gateway Verified"
+        inv.payment_reference = poll_res.get("utr") or poll_res.get("payment_id") or reference_id
+        inv.amount_received = inv.grand_total
+        inv.paid_at = datetime.utcnow()
+        inv.verified_by_user_id = user.id
+        inv.verified_by_name = f"Gateway Poll ({user.name})"
+        db.commit()
 
     return poll_res
 
@@ -6932,9 +7141,10 @@ def list_public_salons(db: Session = Depends(get_db)):
 def get_public_salon_profile(
     salon_slug: str,
     date: Optional[str] = None,
+    branch_id: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """Loads public salon metadata, online-bookable services, stylists, and booked slots for entitled salons."""
+    """Loads public salon metadata, branches, online-bookable services, branch stylists, and booked slots."""
     slug_clean = (salon_slug or "").strip().lower()
     salon = db.query(SalonModel).filter(
         (SalonModel.slug.ilike(slug_clean)) | (SalonModel.id == salon_slug)
@@ -6951,46 +7161,115 @@ def get_public_salon_profile(
             detail="Online booking is unavailable because this salon's 7-day trial or subscription has expired.",
         )
 
+    branches = (
+        db.query(BranchModel)
+        .filter(BranchModel.salon_id == salon.id, BranchModel.is_active == True)
+        .order_by(BranchModel.created_at.asc())
+        .all()
+    )
+    if not branches:
+        branches = (
+            db.query(BranchModel)
+            .filter(BranchModel.salon_id == salon.id)
+            .order_by(BranchModel.created_at.asc())
+            .all()
+        )
+
+    target_branch = None
+    req_bid = (branch_id or "").strip()
+    if req_bid:
+        target_branch = next((b for b in branches if b.id == req_bid), None)
+        if not target_branch:
+            raise HTTPException(status_code=400, detail="Selected branch not found for this salon.")
+    elif branches:
+        target_branch = branches[0]
+
+    public_branch_id = target_branch.id if target_branch else None
+    is_primary_branch = bool(target_branch and branches and target_branch.id == branches[0].id)
+
     services = [
-        s.to_dict()
+        s.to_dict(branch_id=public_branch_id)
         for s in db.query(ServiceModel)
         .filter(ServiceModel.salon_id == salon.id, ServiceModel.is_active == True)
         .all()
         if s.is_online_bookable
     ]
 
+    staff_q = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.is_active == True)
+    if public_branch_id:
+        staff_q = staff_q.filter(
+            (StaffModel.branch_id == public_branch_id)
+            | (StaffModel.branch_id == None)
+            | (StaffModel.branch_id == "")
+        )
     staff_list = [
         {
             "id": st.id,
             "name": st.name,
             "role": st.role,
+            "branchId": st.branch_id or "",
             "specialty": (json.loads(st.specialties_json)[0] if st.specialties_json else "Stylist"),
             "avatar": st.avatar,
             "rating": st.rating or 4.9,
             "isActive": st.is_active,
         }
-        for st in db.query(StaffModel)
-        .filter(StaffModel.salon_id == salon.id, StaffModel.is_active == True)
-        .all()
+        for st in staff_q.all()
     ]
 
     booked_slots = []
     if date:
-        appts = db.query(AppointmentModel).filter(
+        appts_q = db.query(AppointmentModel).filter(
             AppointmentModel.salon_id == salon.id,
             AppointmentModel.date == date,
-        ).all()
-        for apt in appts:
+        )
+        if public_branch_id:
+            if is_primary_branch or len(branches) <= 1:
+                appts_q = appts_q.filter(
+                    (AppointmentModel.branch_id == public_branch_id)
+                    | (AppointmentModel.branch_id == "Flagship")
+                    | (AppointmentModel.branch_id == None)
+                    | (AppointmentModel.branch_id == "")
+                )
+            else:
+                appts_q = appts_q.filter(AppointmentModel.branch_id == public_branch_id)
+        for apt in appts_q.all():
             if normalize_appt_status(apt.status) in ("confirmed", "in_service", "scheduled"):
                 booked_slots.append({
                     "staffId": apt.staff_id,
                     "staffName": apt.staff_name,
+                    "branchId": apt.branch_id or "",
                     "startTime": apt.start_time,
                     "endTime": apt.end_time,
                 })
 
+    salon_payload = _serialize_public_salon(salon)
+    if target_branch:
+        salon_payload["chairs"] = target_branch.chairs if target_branch.chairs is not None else salon.chairs
+        salon_payload["branch"] = target_branch.name
+        if target_branch.city:
+            salon_payload["city"] = target_branch.city
+        if target_branch.address:
+            salon_payload["address"] = target_branch.address
+        if target_branch.phone:
+            salon_payload["phone"] = target_branch.phone
+
+    branches_payload = [
+        {
+            "id": b.id,
+            "name": b.name,
+            "code": b.code or "",
+            "city": b.city or salon.city or "",
+            "address": b.address or salon.address or "",
+            "phone": b.phone or salon.phone or "",
+            "chairs": b.chairs if b.chairs is not None else (salon.chairs or 6),
+        }
+        for b in branches
+    ]
+
     return {
-        "salon": _serialize_public_salon(salon),
+        "salon": salon_payload,
+        "branches": branches_payload,
+        "selectedBranchId": public_branch_id,
         "services": services,
         "staff": staff_list,
         "bookedSlots": booked_slots,
@@ -7009,6 +7288,7 @@ def _check_and_assign_appointment_slot(
     staff_name_val: str = "",
     branch_id: Optional[str] = None,
     allow_double_booking: bool = False,
+    exclude_appointment_id: Optional[str] = None,
 ) -> tuple[str, str]:
     """
     Enforces salon/branch chair capacity and stylist availability with row locking,
@@ -7031,6 +7311,8 @@ def _check_and_assign_appointment_slot(
 
     overlapping_appts = []
     for c_apt in day_appts:
+        if exclude_appointment_id and c_apt.id == exclude_appointment_id:
+            continue
         if normalize_appt_status(c_apt.status) not in ("confirmed", "in_service", "scheduled"):
             continue
         c_start = parse_time_to_minutes(c_apt.start_time or c_apt.time)
@@ -7042,7 +7324,7 @@ def _check_and_assign_appointment_slot(
         chair_limit = salon.chairs or 6
         if branch_id:
             br = db.query(BranchModel).filter(BranchModel.id == branch_id, BranchModel.salon_id == salon.id).first()
-            if br and br.chairs:
+            if br and br.chairs is not None and br.chairs > 0:
                 chair_limit = br.chairs
         if len(overlapping_appts) >= max(1, int(chair_limit)):
             raise HTTPException(
@@ -7082,14 +7364,22 @@ def _check_and_assign_appointment_slot(
 
     resolved_id = (staff_id_val or "").strip()
     resolved_name = (staff_name_val or "").strip()
-    if resolved_id and not resolved_name:
-        st = db.query(StaffModel).filter(StaffModel.id == resolved_id, StaffModel.salon_id == salon.id).first()
-        if st:
-            resolved_name = st.name
-    elif resolved_name and not resolved_id:
-        st = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.name.ilike(resolved_name)).first()
-        if st:
-            resolved_id = st.id
+    st_match = None
+    if resolved_id:
+        st_match = db.query(StaffModel).filter(StaffModel.id == resolved_id, StaffModel.salon_id == salon.id).first()
+        if st_match:
+            if not resolved_name:
+                resolved_name = st_match.name
+    elif resolved_name:
+        st_match = db.query(StaffModel).filter(StaffModel.salon_id == salon.id, StaffModel.name.ilike(resolved_name)).first()
+        if st_match:
+            resolved_id = st_match.id
+
+    if st_match and branch_id and (st_match.branch_id or "").strip() and st_match.branch_id.strip() != branch_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Stylist {st_match.name} is assigned to a different branch.",
+        )
 
     if not allow_double_booking:
         for c_apt in overlapping_appts:
@@ -7103,6 +7393,42 @@ def _check_and_assign_appointment_slot(
                 )
 
     return resolved_id, resolved_name
+
+
+def _resolve_public_branch(
+    db: Session,
+    salon_id: str,
+    raw_branch_id: Optional[str],
+) -> tuple[Optional[str], str]:
+    """Resolves public booking/consultation target branch ID for a salon."""
+    req = (raw_branch_id or "").strip()
+    if req.lower() in ("all", "none", "null"):
+        req = ""
+    if req and req != "Flagship":
+        br = db.query(BranchModel).filter(
+            BranchModel.id == req,
+            BranchModel.salon_id == salon_id,
+        ).first()
+        if not br:
+            raise HTTPException(status_code=400, detail="Selected branch not found for this salon.")
+        return br.id, br.id
+
+    primary = (
+        db.query(BranchModel)
+        .filter(BranchModel.salon_id == salon_id, BranchModel.is_active == True)
+        .order_by(BranchModel.created_at.asc())
+        .first()
+    )
+    if not primary:
+        primary = (
+            db.query(BranchModel)
+            .filter(BranchModel.salon_id == salon_id)
+            .order_by(BranchModel.created_at.asc())
+            .first()
+        )
+    if primary:
+        return primary.id, primary.id
+    return None, "Flagship"
 
 
 @router.post("/public/salons/{salon_slug}/book", tags=["PublicBooking"])
@@ -7136,6 +7462,10 @@ def create_public_booking(
     if not customer_name or len(digits) < 10:
         raise HTTPException(status_code=400, detail="Valid full name and 10-digit WhatsApp/mobile number are required.")
 
+    public_branch_id, stored_branch_id = _resolve_public_branch(
+        db, salon.id, data.get("branchId") or data.get("branch_id")
+    )
+
     date_val = str(data.get("date") or datetime.utcnow().strftime("%Y-%m-%d")).strip()
     raw_start = str(data.get("startTime") or data.get("time") or "11:00 AM").strip()
     start_mins = parse_time_to_minutes(raw_start)
@@ -7147,11 +7477,19 @@ def create_public_booking(
         db_services = db.query(ServiceModel).filter(
             ServiceModel.salon_id == salon.id,
             ServiceModel.id.in_(service_ids),
+            ServiceModel.is_active == True,
+            ServiceModel.is_online_bookable == True,
         ).all()
 
     if db_services:
         total_duration = sum(int(s.duration_minutes or 45) for s in db_services)
-        total_price = sum(float(s.price or 0.0) for s in db_services)
+        total_price = sum(
+            float(
+                (s.get_branch_prices().get(public_branch_id, s.price) if public_branch_id else s.price)
+                or 0.0
+            )
+            for s in db_services
+        )
         service_names = " + ".join(s.name for s in db_services)
         primary_service_id = db_services[0].id
     else:
@@ -7172,6 +7510,7 @@ def create_public_booking(
         raw_start=raw_start,
         staff_id_val=str(data.get("staffId") or "").strip(),
         staff_name_val=str(data.get("staffName") or "").strip(),
+        branch_id=public_branch_id,
     )
 
     # Upsert customer within this salon
@@ -7183,6 +7522,7 @@ def create_public_booking(
         customer = CustomerModel(
             id=f"cst_{uuid.uuid4().hex[:12]}",
             salon_id=salon.id,
+            branch_id=public_branch_id or "",
             name=customer_name,
             phone=customer_phone,
             email=str(data.get("customerEmail") or ""),
@@ -7194,10 +7534,13 @@ def create_public_booking(
         )
         db.add(customer)
         db.flush()
+    elif public_branch_id and not (customer.branch_id or "").strip():
+        customer.branch_id = public_branch_id
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
+        branch_id=stored_branch_id,
         customer_id=customer.id,
         customer_name=customer_name,
         customer_phone=customer_phone,
@@ -7258,6 +7601,10 @@ def submit_public_consultation(
     if not client_name or len(digits) < 10:
         raise HTTPException(status_code=400, detail="Client name and valid 10-digit contact number are required.")
 
+    public_branch_id, stored_branch_id = _resolve_public_branch(
+        db, salon.id, data.get("branchId") or data.get("branch_id")
+    )
+
     email = str(data.get("email") or "").strip().lower()
     stylist_name = str(data.get("stylistName") or "Senior Specialist").strip() or "Senior Specialist"
     date_val = str(data.get("preferredDate") or datetime.utcnow().strftime("%Y-%m-%d")).strip()
@@ -7298,6 +7645,7 @@ def submit_public_consultation(
         cust = CustomerModel(
             id=f"cst_{uuid.uuid4().hex[:12]}",
             salon_id=salon.id,
+            branch_id=public_branch_id or "",
             name=client_name,
             phone=contact,
             email=email,
@@ -7306,6 +7654,8 @@ def submit_public_consultation(
         db.add(cust)
         db.flush()
     else:
+        if public_branch_id and not (cust.branch_id or "").strip():
+            cust.branch_id = public_branch_id
         existing_notes = (cust.notes or "").strip()
         cust.notes = f"{consultation_summary}\n---\n{existing_notes}" if existing_notes else consultation_summary
         if email and not cust.email:
@@ -7318,12 +7668,15 @@ def submit_public_consultation(
         start_mins=start_mins,
         end_mins=start_mins + 30,
         raw_start=raw_time,
+        staff_id_val=str(data.get("stylistId") or "").strip(),
         staff_name_val=stylist_name,
+        branch_id=public_branch_id,
     )
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
+        branch_id=stored_branch_id,
         customer_id=cust.id,
         customer_name=client_name,
         customer_phone=contact,
