@@ -196,12 +196,18 @@ def generate_inventory_intelligence(
         orchestrator = AIOrchestrator()
         prompt_data = json.dumps(ai_payload, ensure_ascii=False, default=str)
         result = orchestrator.generate(
+            db=db,
+            user=user,
+            salon=salon,
             feature=AIFeature.INVENTORY_INTELLIGENCE,
-            user_data=prompt_data,
-            output_schema=InventoryIntelligenceAIOutput,
+            user_prompt=prompt_data,
+            requested_branch_id=effective_branch,
+            output_schema_override=InventoryIntelligenceAIOutput,
         )
-        ai_output = result.content
-        ai_provider = result.provider
+        ai_output = getattr(result, "output", None)
+        if ai_output is None:
+            ai_output = getattr(result, "content", None)
+        ai_provider = getattr(result, "provider", None)
     except AIProviderError as e:
         ai_error = f"{e.code.value}: {e.message}"
     except Exception as e:

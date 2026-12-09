@@ -242,8 +242,8 @@ def request_webchat_identity_otp(
     db.flush()
 
     try:
-        from app.api.v1.router import send_otp_email
-        send_otp_email(clean_email, otp_code, purpose="Salon Appointment Verification")
+        from app.services.email_service import send_otp_email
+        send_otp_email(clean_email, "Salon Guest", otp_code)
     except Exception:
         pass
 

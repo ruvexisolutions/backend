@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Body, Request, status, Query, UploadFile, File, Form
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -285,12 +285,25 @@ def reverse_staff_performance_for_invoice(
     is_completing_full = prev_r < Decimal("0.9999") and new_r >= Decimal("0.9999")
     debits: Dict[str, tuple[float, int]] = {}
     for itm in items or []:
-        sid = str(itm.get("staffId") or "").strip()
-        sname = str(itm.get("staffName") or "").strip().lower()
         qty = max(1, int(itm.get("quantity") or 1))
         full_line = to_decimal(itm.get("price"), "0.00") * Decimal(qty)
         line_val = float(quantize_money(full_line * new_r) - quantize_money(full_line * prev_r))
         is_service = itm.get("type") != "product"
+        raw_staff_list = itm.get("staffList")
+        if isinstance(raw_staff_list, list) and len(raw_staff_list) > 0:
+            valid_entries = [e for e in raw_staff_list if isinstance(e, dict)]
+            share_val = line_val / len(raw_staff_list) if valid_entries else line_val
+            for st_entry in valid_entries:
+                sid = str(st_entry.get("staffId") or "").strip()
+                sname = str(st_entry.get("staffName") or "").strip().lower()
+                key = sid or sname
+                if key:
+                    prev_rev, prev_cnt = debits.get(key, (0.0, 0))
+                    debits[key] = (prev_rev + share_val, prev_cnt + (qty if (is_service and is_completing_full) else 0))
+            continue
+
+        sid = str(itm.get("staffId") or "").strip()
+        sname = str(itm.get("staffName") or "").strip().lower()
         key = sid or sname
         if key:
             prev_rev, prev_cnt = debits.get(key, (0.0, 0))
@@ -314,6 +327,202 @@ def reverse_staff_performance_for_invoice(
             st.today_revenue = max(0.0, float(quantize_money(to_decimal(st.today_revenue, "0.00") - to_decimal(rev_sub, "0.00"))))
             st.today_services_count = max(0, int(st.today_services_count or 0) - max(0, svc_sub))
             st.total_services_completed = max(0, int(st.total_services_completed or 0) - max(0, svc_sub))
+
+
+def _apply_invoice_settlement_to_shift(
+    db: Session,
+    salon_id: str,
+    invoice: InvoiceModel,
+    payment_method: str,
+    split_breakdown: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Applies a settled invoice's net tender amounts to the open branch cash register shift."""
+    shift_q = db.query(CashRegisterShiftModel).filter(
+        CashRegisterShiftModel.salon_id == salon_id,
+        CashRegisterShiftModel.status == "open",
+    )
+    if invoice.branch_id:
+        shift_q = shift_q.filter(CashRegisterShiftModel.branch_id == invoice.branch_id)
+    active_shift = shift_q.order_by(CashRegisterShiftModel.opened_at.desc()).first()
+    if not active_shift:
+        return
+
+    grand_total_dec = quantize_money(to_decimal(invoice.grand_total, "0.00"))
+    active_shift.total_sales = float(quantize_money(to_decimal(active_shift.total_sales, "0.00") + grand_total_dec))
+    pm_upper = (payment_method or "").strip().upper()
+    if pm_upper == "CASH":
+        active_shift.cash_sales = float(quantize_money(to_decimal(active_shift.cash_sales, "0.00") + grand_total_dec))
+        active_shift.expected_cash = float(quantize_money(to_decimal(active_shift.expected_cash, "0.00") + grand_total_dec))
+    elif "RAZORPAY" in pm_upper or "UPI" in pm_upper:
+        active_shift.upi_sales = float(quantize_money(to_decimal(active_shift.upi_sales, "0.00") + grand_total_dec))
+    elif pm_upper == "WALLET":
+        # Wallet settlements contribute to total_sales without inflating cash/upi/card register buckets.
+        pass
+    elif pm_upper == "SPLIT":
+        bd = split_breakdown or {}
+        upi_dec = quantize_money(to_decimal(bd.get("upi"), "0.00"))
+        rzp_dec = quantize_money(to_decimal(bd.get("razorpay"), "0.00"))
+        card_dec = quantize_money(to_decimal(bd.get("card"), "0.00"))
+        wallet_dec = quantize_money(to_decimal(bd.get("wallet"), "0.00"))
+        cash_raw_dec = quantize_money(to_decimal(bd.get("cash"), "0.00"))
+        # Net cash kept in register excludes change returned on over-tendered cash splits.
+        net_cash_dec = max(
+            Decimal("0.00"),
+            min(cash_raw_dec, quantize_money(grand_total_dec - upi_dec - rzp_dec - card_dec - wallet_dec)),
+        )
+        active_shift.cash_sales = float(quantize_money(to_decimal(active_shift.cash_sales, "0.00") + net_cash_dec))
+        active_shift.expected_cash = float(quantize_money(to_decimal(active_shift.expected_cash, "0.00") + net_cash_dec))
+        active_shift.upi_sales = float(quantize_money(to_decimal(active_shift.upi_sales, "0.00") + upi_dec + rzp_dec))
+        active_shift.card_sales = float(quantize_money(to_decimal(active_shift.card_sales, "0.00") + card_dec))
+    else:
+        active_shift.card_sales = float(quantize_money(to_decimal(active_shift.card_sales, "0.00") + grand_total_dec))
+
+
+def _settle_pending_invoice_side_effects(
+    db: Session,
+    salon_id: str,
+    invoice: InvoiceModel,
+    user: Optional[UserModel],
+    payment_method: str,
+    split_breakdown: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Applies CRM visits/loyalty, aggregated inventory/consumable deductions, staff revenue,
+    and cash register shift totals when a pending invoice becomes paid.
+    """
+    grand_total_dec = quantize_money(to_decimal(invoice.grand_total, "0.00"))
+    try:
+        items = json.loads(invoice.items_json) if invoice.items_json else []
+    except Exception:
+        items = []
+
+    if invoice.customer_id and invoice.customer_id != "cst_walkin":
+        cust = apply_for_update(
+            db.query(CustomerModel).filter(
+                CustomerModel.id == invoice.customer_id,
+                CustomerModel.salon_id == salon_id,
+            ),
+            db,
+        ).first()
+        if cust:
+            redeem_req = int(invoice.points_redeemed or 0)
+            if redeem_req > 0:
+                if int(cust.loyalty_points or 0) < redeem_req:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Customer no longer has enough loyalty points to settle this pending invoice.",
+                    )
+                cust.loyalty_points = int(cust.loyalty_points or 0) - redeem_req
+
+            awarded_pts = _calculate_loyalty_earn_points(grand_total_dec)
+            invoice.points_earned = awarded_pts
+            cust.total_visits = int(cust.total_visits or 0) + 1
+            cust.visits_count = cust.total_visits
+            cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + grand_total_dec))
+            cust.total_spent = cust.total_spend
+            cust.loyalty_points = int(cust.loyalty_points or 0) + awarded_pts
+            cust.last_visit_date = datetime.utcnow().strftime("%Y-%m-%d")
+
+    agg_needed: Dict[str, int] = {}
+    inv_cache: Dict[str, InventoryModel] = {}
+    product_lines: List[tuple[InventoryModel, int]] = []
+    consumable_lines: List[tuple[ServiceModel, InventoryModel, int]] = []
+
+    for itm in items:
+        if not isinstance(itm, dict):
+            continue
+        qty = max(1, int(itm.get("quantity") or 1))
+        itm_type = str(itm.get("type") or "service").strip().lower()
+        itm_id = str(itm.get("id") or itm.get("productId") or "").strip()
+        if itm_type == "product" and itm_id:
+            inv_item = inv_cache.get(itm_id) or apply_for_update(
+                db.query(InventoryModel).filter(
+                    InventoryModel.id == itm_id,
+                    InventoryModel.salon_id == salon_id,
+                ),
+                db,
+            ).first()
+            if inv_item:
+                inv_cache[inv_item.id] = inv_item
+                agg_needed[inv_item.id] = agg_needed.get(inv_item.id, 0) + qty
+                product_lines.append((inv_item, qty))
+        elif itm_id:
+            srv = db.query(ServiceModel).filter(
+                ServiceModel.id == itm_id,
+                ServiceModel.salon_id == salon_id,
+            ).first()
+            if srv and srv.material_item_id:
+                stock_item = inv_cache.get(srv.material_item_id) or apply_for_update(
+                    db.query(InventoryModel).filter(
+                        InventoryModel.id == srv.material_item_id,
+                        InventoryModel.salon_id == salon_id,
+                    ),
+                    db,
+                ).first()
+                if stock_item:
+                    c_qty = max(1, int(srv.material_quantity or 1)) * qty
+                    inv_cache[stock_item.id] = stock_item
+                    agg_needed[stock_item.id] = agg_needed.get(stock_item.id, 0) + c_qty
+                    consumable_lines.append((srv, stock_item, c_qty))
+
+    for inv_id, total_needed in agg_needed.items():
+        inv_obj = inv_cache[inv_id]
+        if int(inv_obj.current_stock or 0) < total_needed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient stock for '{inv_obj.name}'. Available: {int(inv_obj.current_stock or 0)}, required: {total_needed}.",
+            )
+
+    for inv_item, qty in product_lines:
+        prev_stock = int(inv_item.current_stock or 0)
+        updated_inv = db.query(InventoryModel).filter(
+            InventoryModel.id == inv_item.id,
+            InventoryModel.salon_id == salon_id,
+            InventoryModel.current_stock >= qty,
+        ).update(
+            {InventoryModel.current_stock: InventoryModel.current_stock - qty},
+            synchronize_session=False,
+        )
+        if updated_inv == 0:
+            raise HTTPException(status_code=400, detail=f"Insufficient stock for '{inv_item.name}'.")
+        db.refresh(inv_item)
+        db.add(InventoryLedgerModel(
+            salon_id=salon_id,
+            item_id=inv_item.id,
+            item_name=inv_item.name,
+            change_qty=-qty,
+            previous_stock=prev_stock,
+            new_stock=inv_item.current_stock,
+            reason=f"sale_invoice_{invoice.invoice_number}",
+            performed_by=user.name if user else "POS Checkout",
+        ))
+
+    for srv, stock_item, qty_to_deduct in consumable_lines:
+        prev_stock = int(stock_item.current_stock or 0)
+        updated_inv = db.query(InventoryModel).filter(
+            InventoryModel.id == stock_item.id,
+            InventoryModel.salon_id == salon_id,
+            InventoryModel.current_stock >= qty_to_deduct,
+        ).update(
+            {InventoryModel.current_stock: InventoryModel.current_stock - qty_to_deduct},
+            synchronize_session=False,
+        )
+        if updated_inv == 0:
+            raise HTTPException(status_code=400, detail=f"Insufficient consumable stock for '{srv.name}'.")
+        db.refresh(stock_item)
+        db.add(InventoryLedgerModel(
+            salon_id=salon_id,
+            item_id=stock_item.id,
+            item_name=stock_item.name,
+            change_qty=-qty_to_deduct,
+            previous_stock=prev_stock,
+            new_stock=stock_item.current_stock,
+            reason=f"service_consumption_{invoice.invoice_number}",
+            performed_by=f"Service: {srv.name} ({user.name if user else 'Staff'})",
+        ))
+
+    update_staff_performance_for_invoice(db, salon_id, invoice, items)
+    _apply_invoice_settlement_to_shift(db, salon_id, invoice, payment_method, split_breakdown)
 
 
 # ============================================================================
@@ -1217,7 +1426,7 @@ def forgot_password(request: Request, payload: Dict[str, Any] = Body(...), db: S
         "message": f"Password reset link sent to {user.email}. Please check your inbox.",
     }
     # Security: Never return reset tokens in production HTTP payloads
-    if os.getenv("ALLOW_DEV_RESET_TOKEN", "").lower() == "true":
+    if not _IS_PRODUCTION and os.getenv("ALLOW_DEV_RESET_TOKEN", "").lower() == "true":
         response["reset_token"] = reset_token
     return response
 
@@ -1323,20 +1532,23 @@ def request_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), d
         if not clean_target or "@" not in clean_target:
             raise HTTPException(status_code=400, detail="A valid registered email address is required")
         user = db.query(UserModel).filter(UserModel.email.ilike(clean_target)).first()
+        otp_key = clean_target
     else:
+        raw_digits = "".join(c for c in raw_phone if c.isdigit())
+        if len(raw_digits) < 10:
+            raise HTTPException(status_code=400, detail="A valid registered email or 10-digit phone number is required")
+        otp_key = raw_digits[-10:]
         clean_target = "".join(c for c in raw_phone if c.isdigit() or c == "+")
-        if not clean_target or len(clean_target) < 10:
-            raise HTTPException(status_code=400, detail="A valid registered email or phone number is required")
         user = None
         for u in db.query(UserModel).all():
-            u_phone = "".join(c for c in (u.phone or "") if c.isdigit() or c == "+")
-            if u_phone and (clean_target.endswith(u_phone[-10:]) or u_phone.endswith(clean_target[-10:])):
+            u_digits = "".join(c for c in (u.phone or "") if c.isdigit())
+            if len(u_digits) >= 10 and u_digits[-10:] == otp_key:
                 user = u
                 break
 
     # Rate limiting: max 5 requests per 10 minutes
     ten_min_ago = datetime.utcnow() - timedelta(minutes=10)
-    filter_cond = (OTPModel.email == clean_target) if is_email else (OTPModel.phone == clean_target)
+    filter_cond = (OTPModel.email == otp_key) if is_email else (OTPModel.phone == otp_key)
     recent_count = db.query(OTPModel).filter(
         filter_cond,
         OTPModel.created_at >= ten_min_ago
@@ -1359,6 +1571,8 @@ def request_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), d
                 else "No account found for this mobile number. Please create an account first or sign in with your registered email."
             ),
         )
+    if getattr(user, "is_active", True) is False:
+        raise HTTPException(status_code=403, detail="Account has been deactivated. Contact your salon administrator.")
 
     # Invalidate previous unused OTPs for this target
     db.query(OTPModel).filter(filter_cond, OTPModel.is_used == False).update(
@@ -1368,8 +1582,8 @@ def request_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), d
     # Generate cryptographically secure 6-digit code
     otp_code = f"{secrets.randbelow(900000) + 100000}"
     otp_record = OTPModel(
-        phone=user.phone or clean_target[:32],
-        email=user.email or (clean_target if is_email else None),
+        phone=otp_key if not is_email else (user.phone or clean_target[:32]),
+        email=otp_key if is_email else user.email,
         otp_hash=hash_password(otp_code),
         expires_at=datetime.utcnow() + timedelta(minutes=5),
         attempts=0,
@@ -1395,8 +1609,8 @@ def request_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), d
         "success": True,
         "message": f"6-digit verification code sent to {user.email or clean_target}. Valid for 5 minutes.",
     }
-    # Security: dev_otp only exposed if explicitly activated via ALLOW_DEV_OTP for test runners
-    if os.getenv("ALLOW_DEV_OTP", "").lower() == "true":
+    # Security: dev_otp only exposed if explicitly activated via ALLOW_DEV_OTP outside production
+    if not _IS_PRODUCTION and os.getenv("ALLOW_DEV_OTP", "").lower() == "true":
         response_payload["dev_otp"] = otp_code
 
     return response_payload
@@ -1416,21 +1630,27 @@ def verify_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), db
     is_email = bool("@" in raw_email or "@" in raw_phone)
     if is_email:
         clean_target = raw_email if "@" in raw_email else raw_phone.strip().lower()
+        otp_key = clean_target
     else:
+        raw_digits = "".join(c for c in raw_phone if c.isdigit())
+        if len(raw_digits) < 10:
+            raise HTTPException(status_code=400, detail="A valid 10-digit phone number and 6-digit OTP are required")
+        otp_key = raw_digits[-10:]
         clean_target = "".join(c for c in raw_phone if c.isdigit() or c == "+")
 
-    if not clean_target or not otp_code:
+    if not otp_key or not otp_code:
         raise HTTPException(status_code=400, detail="Email address and 6-digit OTP are required")
 
-    filter_cond = (
-        (OTPModel.email == clean_target) | (OTPModel.phone == clean_target[:32])
-    ) if is_email else (OTPModel.phone == clean_target)
+    filter_cond = (OTPModel.email == otp_key) if is_email else (OTPModel.phone == otp_key)
 
-    otp_record = db.query(OTPModel).filter(
-        filter_cond,
-        OTPModel.is_used == False,
-        OTPModel.expires_at >= datetime.utcnow()
-    ).order_by(OTPModel.created_at.desc()).first()
+    otp_record = apply_for_update(
+        db.query(OTPModel).filter(
+            filter_cond,
+            OTPModel.is_used == False,
+            OTPModel.expires_at >= datetime.utcnow()
+        ).order_by(OTPModel.created_at.desc()),
+        db,
+    ).first()
 
     if not otp_record:
         raise HTTPException(status_code=400, detail="Invalid or expired OTP. Please request a new code.")
@@ -1446,17 +1666,22 @@ def verify_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), db
         remaining = 5 - otp_record.attempts
         raise HTTPException(status_code=400, detail=f"Incorrect OTP code. {remaining} attempt(s) remaining.")
 
-    # Mark OTP used immediately to prevent replay
-    otp_record.is_used = True
+    # Mark OTP used atomically to prevent concurrent replay
+    consumed = db.query(OTPModel).filter(
+        OTPModel.id == otp_record.id,
+        OTPModel.is_used == False,
+    ).update({OTPModel.is_used: True}, synchronize_session=False)
     db.commit()
+    if consumed == 0:
+        raise HTTPException(status_code=400, detail="OTP has already been used. Please request a new code.")
 
     if is_email:
-        user = db.query(UserModel).filter(UserModel.email.ilike(clean_target)).first()
+        user = db.query(UserModel).filter(UserModel.email.ilike(otp_key)).first()
     else:
         user = None
         for u in db.query(UserModel).all():
-            u_phone = "".join(c for c in (u.phone or "") if c.isdigit() or c == "+")
-            if u_phone and (clean_target.endswith(u_phone[-10:]) or u_phone.endswith(clean_target[-10:])):
+            u_digits = "".join(c for c in (u.phone or "") if c.isdigit())
+            if len(u_digits) >= 10 and u_digits[-10:] == otp_key:
                 user = u
                 break
 
@@ -2183,20 +2408,47 @@ def verify_subscription_payment(
     Verifies Razorpay HMAC signature for Ruvexi platform subscription and activates paid plan.
     """
     _, salon = context
-    order_id = str(payload.get("razorpay_order_id", ""))
-    payment_id = str(payload.get("razorpay_payment_id", ""))
-    signature = str(payload.get("razorpay_signature", ""))
-    plan = str(payload.get("plan", "pro")).lower()
+    order_id = str(payload.get("razorpay_order_id", "")).strip()
+    payment_id = str(payload.get("razorpay_payment_id", "")).strip()
+    signature = str(payload.get("razorpay_signature", "")).strip()
+    plan = str(payload.get("plan", "pro")).strip().lower()
 
-    if not order_id or not payment_id:
-        raise HTTPException(status_code=400, detail="Missing razorpay_order_id or razorpay_payment_id")
+    if not order_id or not payment_id or not signature:
+        raise HTTPException(status_code=400, detail="Missing razorpay_order_id, razorpay_payment_id, or razorpay_signature")
+    if plan not in ("pro", "enterprise"):
+        raise HTTPException(status_code=400, detail="Invalid subscription plan. Allowed: 'pro' or 'enterprise'.")
 
     is_valid = razorpay_service.verify_payment_signature(order_id, payment_id, signature)
     if not is_valid:
         raise HTTPException(status_code=400, detail="Invalid Razorpay subscription payment signature")
 
+    if razorpay_service.is_configured and razorpay_service.client:
+        gw_data = razorpay_service.fetch_payment_and_order(order_id, payment_id)
+        if not gw_data:
+            raise HTTPException(status_code=400, detail="Unable to verify subscription payment with Razorpay gateway.")
+        gw_payment = gw_data.get("payment") or {}
+        gw_order = gw_data.get("order") or {}
+        if str(gw_payment.get("order_id") or "") != order_id:
+            raise HTTPException(status_code=400, detail="Payment does not belong to the specified Razorpay order.")
+        if str(gw_payment.get("status") or "").lower() != "captured":
+            raise HTTPException(status_code=400, detail="Razorpay subscription payment is not captured.")
+        if str(gw_payment.get("currency") or "").upper() != "INR":
+            raise HTTPException(status_code=400, detail="Invalid subscription payment currency; expected INR.")
+        expected_paise = int(round(razorpay_service.get_plan_price(plan) * 100))
+        if int(gw_payment.get("amount") or 0) != expected_paise:
+            raise HTTPException(status_code=400, detail="Razorpay subscription amount does not match selected plan price.")
+        gw_notes = gw_order.get("notes") or gw_payment.get("notes") or {}
+        if str(gw_notes.get("salon_id") or "") != salon.id:
+            raise HTTPException(status_code=403, detail="Razorpay subscription order does not belong to this salon.")
+        if gw_notes.get("plan") and str(gw_notes.get("plan")).lower() != plan:
+            raise HTTPException(status_code=400, detail="Razorpay subscription order plan mismatch.")
+        if gw_notes.get("type") and str(gw_notes.get("type")) != "Ruvexi_platform_subscription":
+            raise HTTPException(status_code=400, detail="Invalid Razorpay order type for subscription activation.")
+    elif _IS_PRODUCTION:
+        raise HTTPException(status_code=503, detail="Razorpay subscription verification gateway is not configured.")
+
     salon.subscription_status = "active"
-    salon.subscription_plan = plan if plan in ("pro", "enterprise") else "pro"
+    salon.subscription_plan = plan
     salon.trial_ends_at = None
     db.commit()
     db.refresh(salon)
@@ -3235,17 +3487,30 @@ def delete_staff(
     ).first()
     if member:
         assert_record_branch_access(user, salon.id, member.branch_id, db)
-        # If this staff member was a receptionist with user credentials, revoke login & clean invites
+        # If this staff member was non-manager staff with login credentials, revoke login & clean invites
+        _mgr_roles = ("SALON_MANAGER", "OWNER", "MANAGER", "ADMIN", "MASTER_ADMIN")
         if member.email:
             db.query(UserModel).filter(
                 UserModel.email.ilike(member.email),
                 UserModel.salon_id == salon.id,
-                UserModel.role == "SALON_RECEPTIONIST"
+                ~func.upper(func.coalesce(UserModel.role, "")).in_(_mgr_roles),
             ).delete(synchronize_session=False)
             db.query(InvitationModel).filter(
                 InvitationModel.email.ilike(member.email),
                 InvitationModel.salon_id == salon.id
             ).delete(synchronize_session=False)
+        elif member.phone:
+            m_digits = "".join(c for c in member.phone if c.isdigit())
+            if len(m_digits) >= 10:
+                m_tail = m_digits[-10:]
+                candidates = db.query(UserModel).filter(
+                    UserModel.salon_id == salon.id,
+                    ~func.upper(func.coalesce(UserModel.role, "")).in_(_mgr_roles),
+                ).all()
+                for cand in candidates:
+                    c_digits = "".join(c for c in (cand.phone or "") if c.isdigit())
+                    if len(c_digits) >= 10 and c_digits[-10:] == m_tail:
+                        db.delete(cand)
         db.delete(member)
         db.commit()
     return {"success": True, "id": staff_id}
@@ -3786,6 +4051,8 @@ def create_invoice(
     # Resolve authoritative prices & validate quantities from DB catalog (never trust client price or subtotal)
     computed_subtotal_dec = Decimal("0.00")
     normalized_items: List[Dict[str, Any]] = []
+    agg_needed_by_inv_id: Dict[str, int] = {}
+    inv_cache: Dict[str, InventoryModel] = {}
     product_deductions: List[tuple[InventoryModel, int]] = []
     service_consumables: List[tuple[ServiceModel, InventoryModel, int]] = []
 
@@ -3806,7 +4073,7 @@ def create_invoice(
         if item_type == "product":
             if not item_id:
                 raise HTTPException(status_code=400, detail="Product item must include a valid inventory ID.")
-            inv_item = apply_for_update(
+            inv_item = inv_cache.get(item_id) or apply_for_update(
                 db.query(InventoryModel).filter(
                     InventoryModel.id == item_id,
                     InventoryModel.salon_id == salon_id,
@@ -3815,11 +4082,8 @@ def create_invoice(
             ).first()
             if not inv_item:
                 raise HTTPException(status_code=404, detail=f"Inventory product '{item_id}' not found in this salon.")
-            if int(inv_item.current_stock or 0) < qty:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Insufficient stock for '{inv_item.name}'. Available: {int(inv_item.current_stock or 0)}, requested: {qty}."
-                )
+            inv_cache[inv_item.id] = inv_item
+            agg_needed_by_inv_id[inv_item.id] = agg_needed_by_inv_id.get(inv_item.id, 0) + qty
             unit_price_dec = quantize_money(to_decimal(inv_item.retail_price or inv_item.selling_price, "0.00"))
             product_deductions.append((inv_item, qty))
             norm_itm = dict(itm)
@@ -3853,7 +4117,7 @@ def create_invoice(
             )
             unit_price_dec = quantize_money(to_decimal(srv_price, "0.00"))
             if srv.material_item_id:
-                stock_item = apply_for_update(
+                stock_item = inv_cache.get(srv.material_item_id) or apply_for_update(
                     db.query(InventoryModel).filter(
                         InventoryModel.id == srv.material_item_id,
                         InventoryModel.salon_id == salon_id,
@@ -3861,12 +4125,9 @@ def create_invoice(
                     db,
                 ).first()
                 if stock_item:
+                    inv_cache[stock_item.id] = stock_item
                     qty_to_deduct = max(1, int(srv.material_quantity or 1)) * qty
-                    if int(stock_item.current_stock or 0) < qty_to_deduct:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Insufficient consumable stock for '{srv.name}' ({stock_item.name})."
-                        )
+                    agg_needed_by_inv_id[stock_item.id] = agg_needed_by_inv_id.get(stock_item.id, 0) + qty_to_deduct
                     service_consumables.append((srv, stock_item, qty_to_deduct))
             norm_itm = dict(itm)
             norm_itm["id"] = srv.id
@@ -3877,6 +4138,15 @@ def create_invoice(
             normalized_items.append(norm_itm)
 
         computed_subtotal_dec = quantize_money(computed_subtotal_dec + (unit_price_dec * Decimal(qty)))
+
+    for inv_id, total_needed in agg_needed_by_inv_id.items():
+        inv_obj = inv_cache[inv_id]
+        available = int(inv_obj.current_stock or 0)
+        if available < total_needed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient stock for '{inv_obj.name}'. Available: {available}, requested: {total_needed}."
+            )
 
     items = normalized_items
     computed_subtotal = float(computed_subtotal_dec)
@@ -3961,13 +4231,18 @@ def create_invoice(
         db.add(cust)
         db.flush()
 
+    requested_status = str(data.get("status") or data.get("paymentStatus") or "paid").strip().lower()
+    if requested_status not in ("paid", "pending"):
+        raise HTTPException(status_code=400, detail="Invalid initial invoice status. Allowed: 'paid' or 'pending'.")
+
     if points_redeemed > 0 and cust:
-        # Validate customer has enough points: 1 point = ₹1
+        # Validate customer has enough points: 1 point = ₹1; defer debit if invoice starts pending
         actual_redeem = min(points_redeemed, int(cust.loyalty_points or 0))
         points_discount_dec = min(Decimal(actual_redeem), taxable_amount_dec)
         points_redeemed = int(points_discount_dec)
         taxable_amount_dec = max(Decimal("0.00"), quantize_money(taxable_amount_dec - points_discount_dec))
-        cust.loyalty_points = max(0, int(cust.loyalty_points or 0) - points_redeemed)
+        if requested_status == "paid":
+            cust.loyalty_points = max(0, int(cust.loyalty_points or 0) - points_redeemed)
     else:
         points_redeemed = 0
 
@@ -3996,10 +4271,6 @@ def create_invoice(
         if first_with_staff:
             top_staff_id = str(first_with_staff.get("staffId") or "")
             top_staff_name = top_staff_name or str(first_with_staff.get("staffName") or "")
-
-    requested_status = str(data.get("status") or data.get("paymentStatus") or "paid").strip().lower()
-    if requested_status not in ("paid", "pending"):
-        raise HTTPException(status_code=400, detail="Invalid initial invoice status. Allowed: 'paid' or 'pending'.")
 
     invoice = InvoiceModel(
         id=f"inv_{uuid.uuid4().hex[:12]}",
@@ -4031,7 +4302,18 @@ def create_invoice(
         date=data.get("date") or datetime.utcnow().strftime("Today, %I:%M %p"),
     )
     db.add(invoice)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key:
+            existing_inv = db.query(InvoiceModel).filter(
+                InvoiceModel.salon_id == salon_id,
+                InvoiceModel.idempotency_key == idempotency_key,
+            ).first()
+            if existing_inv:
+                return existing_inv.to_dict()
+        raise
 
     raw_method = str(data.get("paymentMethod") or "CASH").upper()
     if "SPLIT" in raw_method:
@@ -4303,31 +4585,8 @@ def create_invoice(
         # Credit staff productivity & commission
         update_staff_performance_for_invoice(db, salon_id, invoice, items)
 
-        # Update active cash register shift if open (scoped to branch when branch_id is set)
-        shift_q = db.query(CashRegisterShiftModel).filter(
-            CashRegisterShiftModel.salon_id == salon_id,
-            CashRegisterShiftModel.status == "open"
-        )
-        if effective_branch_id:
-            shift_q = shift_q.filter(CashRegisterShiftModel.branch_id == effective_branch_id)
-        active_shift = shift_q.order_by(CashRegisterShiftModel.opened_at.desc()).first()
-        if active_shift:
-            active_shift.total_sales = float(quantize_money(to_decimal(active_shift.total_sales, "0.00") + grand_total_dec))
-            if payment_method == "CASH":
-                active_shift.cash_sales = float(quantize_money(to_decimal(active_shift.cash_sales, "0.00") + grand_total_dec))
-                active_shift.expected_cash = float(quantize_money(to_decimal(active_shift.expected_cash, "0.00") + grand_total_dec))
-            elif payment_method == "UPI":
-                active_shift.upi_sales = float(quantize_money(to_decimal(active_shift.upi_sales, "0.00") + grand_total_dec))
-            elif payment_method == "SPLIT":
-                cash_part = float(quantize_money(to_decimal(split_breakdown.get("cash"), "0.00")))
-                upi_part = float(quantize_money(to_decimal(split_breakdown.get("upi"), "0.00")))
-                card_part = float(quantize_money(to_decimal(split_breakdown.get("card"), "0.00")))
-                active_shift.cash_sales = float(quantize_money(to_decimal(active_shift.cash_sales, "0.00") + Decimal(str(cash_part))))
-                active_shift.expected_cash = float(quantize_money(to_decimal(active_shift.expected_cash, "0.00") + Decimal(str(cash_part))))
-                active_shift.upi_sales = float(quantize_money(to_decimal(active_shift.upi_sales, "0.00") + Decimal(str(upi_part))))
-                active_shift.card_sales = float(quantize_money(to_decimal(active_shift.card_sales, "0.00") + Decimal(str(card_part))))
-            else:
-                active_shift.card_sales = float(quantize_money(to_decimal(active_shift.card_sales, "0.00") + grand_total_dec))
+        # Update active cash register shift if open (scoped to branch, excluding WALLET from card_sales)
+        _apply_invoice_settlement_to_shift(db, salon_id, invoice, payment_method, split_breakdown)
     else:
         # Save as pending payment request
         invoice.status = "pending"
@@ -4349,7 +4608,18 @@ def create_invoice(
         )
         db.add(pending_payment)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key:
+            existing_inv = db.query(InvoiceModel).filter(
+                InvoiceModel.salon_id == salon_id,
+                InvoiceModel.idempotency_key == idempotency_key,
+            ).first()
+            if existing_inv:
+                return existing_inv.to_dict()
+        raise
     db.refresh(invoice)
 
     # Non-blocking queue of digital invoice / payment confirmation via Salon's own WhatsApp connection
@@ -5203,72 +5473,13 @@ def confirm_invoice_payment(
     invoice.verified_by_user_id = user.id if user else None
     invoice.paid_at = datetime.utcnow()
 
-    # Credit customer visits & loyalty points if not already credited
-    if invoice.customer_id:
-        cust = db.query(CustomerModel).filter(
-            CustomerModel.id == invoice.customer_id,
-            CustomerModel.salon_id == salon.id
-        ).first()
-        if cust:
-            awarded_pts = _calculate_loyalty_earn_points(grand_total_dec)
-            invoice.points_earned = awarded_pts
-            cust.total_visits = int(cust.total_visits or 0) + 1
-            cust.visits_count = cust.total_visits
-            cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + grand_total_dec))
-            cust.total_spent = cust.total_spend
-            cust.loyalty_points = int(cust.loyalty_points or 0) + awarded_pts
-            cust.last_visit_date = datetime.utcnow().strftime("%Y-%m-%d")
-
-    # Deduct retail inventory items if not already deducted
-    items = []
-    try:
-        items = json.loads(invoice.items_json) if invoice.items_json else []
-    except Exception:
-        items = []
-
-    for itm in items:
-        if itm.get("type") == "product" and itm.get("id"):
-            inv_item = db.query(InventoryModel).filter(
-                InventoryModel.id == itm["id"],
-                InventoryModel.salon_id == salon.id
-            ).first()
-            if inv_item:
-                qty = int(itm.get("quantity") or 1)
-                prev_stock = inv_item.current_stock
-                inv_item.current_stock = max(0, inv_item.current_stock - qty)
-                ledger = InventoryLedgerModel(
-                    salon_id=salon.id,
-                    item_id=inv_item.id,
-                    item_name=inv_item.name,
-                    change_qty=-qty,
-                    previous_stock=prev_stock,
-                    new_stock=inv_item.current_stock,
-                    reason=f"sale_invoice_{invoice.invoice_number}",
-                    performed_by=user.name if user else "POS Checkout"
-                )
-                db.add(ledger)
-
-    # Credit staff productivity & commission on invoice settlement
-    update_staff_performance_for_invoice(db, salon.id, invoice, items)
-
-    # Update active cash register shift (branch-scoped)
-    shift_q = db.query(CashRegisterShiftModel).filter(
-        CashRegisterShiftModel.salon_id == salon.id,
-        CashRegisterShiftModel.status == "open"
-    )
-    if invoice.branch_id:
-        shift_q = shift_q.filter(CashRegisterShiftModel.branch_id == invoice.branch_id)
-    active_shift = shift_q.order_by(CashRegisterShiftModel.opened_at.desc()).first()
-
-    if active_shift:
-        active_shift.total_sales += invoice.grand_total
-        if payment_method == "CASH":
-            active_shift.cash_sales += invoice.grand_total
-            active_shift.expected_cash += invoice.grand_total
-        elif payment_method == "UPI":
-            active_shift.upi_sales += invoice.grand_total
-        else:
-            active_shift.card_sales += invoice.grand_total
+    split_bd = payload.get("paymentBreakdown") or payload.get("splitDetails")
+    if not split_bd and invoice.payment_breakdown_json:
+        try:
+            split_bd = json.loads(invoice.payment_breakdown_json)
+        except Exception:
+            split_bd = {}
+    _settle_pending_invoice_side_effects(db, salon.id, invoice, user, payment_method, split_breakdown=split_bd)
 
     db.commit()
     db.refresh(invoice)
@@ -5918,7 +6129,14 @@ def open_register_shift(
         notes=payload.get("notes", "Shift opened at Front Desk")
     )
     db.add(shift)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        race_existing = existing_q.first()
+        if race_existing:
+            return {"success": True, "message": "Register shift already open", "shift": race_existing.to_dict()}
+        raise
     db.refresh(shift)
     return {"success": True, "message": "Register shift opened successfully", "shift": shift.to_dict()}
 
@@ -6251,6 +6469,12 @@ def verify_razorpay_payment(
         confirmed_at=paid_ts,
     )
     db.add(payment_rec)
+    inv.status = "paid"
+    inv.payment_method = "Razorpay / UPI"
+    inv.payment_reference = payment_id
+    inv.amount_received = inv.grand_total
+    inv.paid_at = paid_ts
+    _settle_pending_invoice_side_effects(db, salon.id, inv, user, "RAZORPAY")
     db.commit()
     db.refresh(inv)
     db.refresh(payment_rec)
@@ -6291,24 +6515,81 @@ def poll_payment_status_without_webhook(
     user, salon = context
     inv = None
     if invoice_id:
-        inv = db.query(InvoiceModel).filter(
-            InvoiceModel.id == invoice_id,
-            InvoiceModel.salon_id == salon.id
+        inv = apply_for_update(
+            db.query(InvoiceModel).filter(
+                InvoiceModel.id == invoice_id,
+                InvoiceModel.salon_id == salon.id
+            ),
+            db,
         ).first()
-        if inv:
-            assert_record_branch_access(user, salon.id, inv.branch_id, db)
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invoice not found")
+        assert_record_branch_access(user, salon.id, inv.branch_id, db)
 
     poll_res = razorpay_service.poll_payment_status(reference_id)
 
-    if poll_res.get("paid") and inv and inv.status != "paid":
-        inv.status = "paid"
-        inv.payment_method = "UPI / Gateway Verified"
-        inv.payment_reference = poll_res.get("utr") or poll_res.get("payment_id") or reference_id
-        inv.amount_received = inv.grand_total
-        inv.paid_at = datetime.utcnow()
-        inv.verified_by_user_id = user.id
-        inv.verified_by_name = f"Gateway Poll ({user.name})"
-        db.commit()
+    if poll_res.get("paid") and inv and inv.status == "pending":
+        gw_notes = poll_res.get("notes") or {}
+        if str(gw_notes.get("salon_id") or "") != salon.id:
+            raise HTTPException(status_code=403, detail="Razorpay payment reference does not belong to this salon.")
+        note_inv_num = str(gw_notes.get("invoice_number") or "")
+        note_inv_id = str(gw_notes.get("invoice_id") or "")
+        if not note_inv_num and not note_inv_id:
+            raise HTTPException(status_code=400, detail="Razorpay reference is missing invoice metadata.")
+        if note_inv_id and note_inv_id != inv.id:
+            raise HTTPException(status_code=400, detail="Razorpay reference does not belong to this invoice.")
+        if note_inv_num and note_inv_num != (inv.invoice_number or ""):
+            raise HTTPException(status_code=400, detail="Razorpay reference invoice number mismatch.")
+        expected_paise = int((quantize_money(to_decimal(inv.grand_total, "0.00")) * Decimal("100")))
+        if poll_res.get("amount_paise") is not None and int(poll_res.get("amount_paise") or 0) != expected_paise:
+            raise HTTPException(status_code=400, detail="Razorpay payment amount does not match invoice grand total.")
+
+        ref_token = str(poll_res.get("utr") or poll_res.get("payment_id") or reference_id).strip()
+        existing_pay = db.query(PaymentModel).filter(
+            PaymentModel.salon_id == salon.id,
+            PaymentModel.provider_ref_id == ref_token,
+        ).first()
+        if existing_pay:
+            raise HTTPException(status_code=409, detail="Duplicate payment reference already applied.")
+
+        paid_ts = datetime.utcnow()
+        updated_rows = db.query(InvoiceModel).filter(
+            InvoiceModel.id == inv.id,
+            InvoiceModel.salon_id == salon.id,
+            InvoiceModel.status == "pending",
+        ).update(
+            {
+                InvoiceModel.status: "paid",
+                InvoiceModel.payment_method: "UPI / Gateway Verified",
+                InvoiceModel.payment_reference: ref_token,
+                InvoiceModel.amount_received: inv.grand_total,
+                InvoiceModel.paid_at: paid_ts,
+                InvoiceModel.verified_by_user_id: user.id,
+                InvoiceModel.verified_by_name: f"Gateway Poll ({user.name})",
+            },
+            synchronize_session=False,
+        )
+        if updated_rows > 0:
+            db.refresh(inv)
+            db.add(PaymentModel(
+                id=f"pay_{uuid.uuid4().hex[:12]}",
+                salon_id=salon.id,
+                invoice_id=inv.id,
+                amount=inv.grand_total,
+                currency="INR",
+                method="RAZORPAY",
+                status="completed",
+                provider_ref_id=ref_token,
+                verification_method="razorpay_gateway_poll",
+                verified_by_user_id=user.id,
+                verified_by_name=user.name,
+                amount_received=inv.grand_total,
+                change_given=0.0,
+                created_at=paid_ts,
+                confirmed_at=paid_ts,
+            ))
+            _settle_pending_invoice_side_effects(db, salon.id, inv, user, "RAZORPAY")
+            db.commit()
 
     return poll_res
 

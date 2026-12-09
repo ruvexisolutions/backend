@@ -278,6 +278,9 @@ class RazorpayService:
                     "status": "paid" if is_paid else qr.get("status", "active"),
                     "payment_id": (captured or {}).get("id"),
                     "utr": utr,
+                    "notes": qr.get("notes") or (captured or {}).get("notes") or {},
+                    "amount_paise": (captured or {}).get("amount") or qr.get("payment_amount") or qr.get("payments_amount_received"),
+                    "currency": (captured or {}).get("currency") or "INR",
                 }
 
             if ref.startswith("order_"):
@@ -295,6 +298,9 @@ class RazorpayService:
                     "status": "paid" if is_paid else order.get("status", "attempted"),
                     "payment_id": (captured or {}).get("id"),
                     "utr": utr,
+                    "notes": order.get("notes") or (captured or {}).get("notes") or {},
+                    "amount_paise": (captured or {}).get("amount") or order.get("amount"),
+                    "currency": (captured or {}).get("currency") or order.get("currency") or "INR",
                 }
 
             if ref.startswith("plink_"):
@@ -307,6 +313,9 @@ class RazorpayService:
                     "status": plink.get("status", "created"),
                     "payment_id": (plink.get("payments") or [{}])[0].get("payment_id"),
                     "utr": None,
+                    "notes": plink.get("notes") or {},
+                    "amount_paise": plink.get("amount_paid") or plink.get("amount"),
+                    "currency": plink.get("currency") or "INR",
                 }
 
             return {"success": False, "auto_verify_supported": True, "paid": False, "status": "unknown_reference"}
