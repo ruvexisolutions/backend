@@ -39,7 +39,7 @@ def get_assistant_capabilities(
             "How is my salon performing this month?",
             "Which customer segments need retention attention?",
             "What is the appointment forecast for next week?",
-            "Which products are low on stock or need reorder review?",
+            "Which salon products are low on stock or need reorder review?",
             "How are my branches performing compared to each other?",
             "What are the top three priorities I should focus on this week?",
         ],
