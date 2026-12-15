@@ -217,9 +217,12 @@ def update_staff_performance_for_invoice(
 
     all_staff = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
     for st in all_staff:
-        matched = credits.get(st.id) or credits.get((st.name or "").strip().lower())
-        if matched:
-            rev_add, svc_add = matched
+        st_name_key = (st.name or "").strip().lower()
+        rev_by_id, svc_by_id = credits.get(st.id, (0.0, 0))
+        rev_by_name, svc_by_name = credits.get(st_name_key, (0.0, 0)) if st_name_key else (0.0, 0)
+        rev_add = rev_by_id + rev_by_name
+        svc_add = svc_by_id + svc_by_name
+        if rev_add > 0.0 or svc_add > 0:
             st.today_revenue = float(quantize_money(to_decimal(st.today_revenue, "0.00") + to_decimal(rev_add, "0.00")))
             st.today_services_count = int(st.today_services_count or 0) + max(0, svc_add)
             st.total_services_completed = int(st.total_services_completed or 0) + max(0, svc_add)
@@ -328,9 +331,12 @@ def reverse_staff_performance_for_invoice(
 
     all_staff = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
     for st in all_staff:
-        matched = debits.get(st.id) or debits.get((st.name or "").strip().lower())
-        if matched:
-            rev_sub, svc_sub = matched
+        st_name_key = (st.name or "").strip().lower()
+        rev_by_id, svc_by_id = debits.get(st.id, (0.0, 0))
+        rev_by_name, svc_by_name = debits.get(st_name_key, (0.0, 0)) if st_name_key else (0.0, 0)
+        rev_sub = rev_by_id + rev_by_name
+        svc_sub = svc_by_id + svc_by_name
+        if rev_sub > 0.0 or svc_sub > 0:
             st.today_revenue = max(0.0, float(quantize_money(to_decimal(st.today_revenue, "0.00") - to_decimal(rev_sub, "0.00"))))
             st.today_services_count = max(0, int(st.today_services_count or 0) - max(0, svc_sub))
             st.total_services_completed = max(0, int(st.total_services_completed or 0) - max(0, svc_sub))
@@ -3775,6 +3781,102 @@ def get_appointments(
     return [a.to_dict() for a in appointments]
 
 
+def _normalize_visit_services_list(
+    db: Session,
+    salon_id: str,
+    raw_items: List[Dict[str, Any]],
+    *,
+    fallback_staff_id: str = "",
+    fallback_staff_name: str = "",
+    fallback_status: str = "in_service",
+) -> List[Dict[str, Any]]:
+    """Normalizes per-service visit items with authoritative catalog & stylist resolution."""
+    catalog = db.query(ServiceModel).filter(ServiceModel.salon_id == salon_id).all()
+    srv_by_id = {s.id: s for s in catalog}
+    srv_by_name = {(s.name or "").strip().lower(): s for s in catalog if (s.name or "").strip()}
+    staff_rows = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
+    stf_by_id = {s.id: s for s in staff_rows}
+    stf_by_name = {(s.name or "").strip().lower(): s for s in staff_rows if (s.name or "").strip()}
+
+    fb_staff = stf_by_id.get(fallback_staff_id) or stf_by_name.get(fallback_staff_name.strip().lower())
+    fb_sid = fb_staff.id if fb_staff else fallback_staff_id
+    fb_sname = fb_staff.name if fb_staff else fallback_staff_name
+
+    normalized: List[Dict[str, Any]] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        req_sid_val = str(raw.get("serviceId") or raw.get("id") or "").strip()
+        req_sname = str(raw.get("name") or raw.get("serviceName") or "").strip()
+        matched_srv = srv_by_id.get(req_sid_val) or srv_by_name.get(req_sname.lower())
+
+        resolved_sid = matched_srv.id if matched_srv else req_sid_val
+        resolved_sname = req_sname or (matched_srv.name if matched_srv else "Salon Service")
+        resolved_price = (
+            float(raw["price"])
+            if raw.get("price") is not None and str(raw.get("price")).strip() != ""
+            else float(matched_srv.price if matched_srv else 0.0)
+        )
+        resolved_dur = int(
+            raw.get("durationMinutes")
+            or raw.get("duration")
+            or (matched_srv.duration_minutes if matched_srv else 45)
+        )
+
+        item_stf_id = str(raw.get("staffId") or "").strip()
+        item_stf_name = str(raw.get("staffName") or "").strip()
+        matched_stf = stf_by_id.get(item_stf_id) or stf_by_name.get(item_stf_name.lower())
+        if matched_stf:
+            resolved_stf_id = matched_stf.id
+            resolved_stf_name = matched_stf.name
+        elif item_stf_id or item_stf_name:
+            resolved_stf_id = item_stf_id
+            resolved_stf_name = item_stf_name
+        else:
+            resolved_stf_id = fb_sid
+            resolved_stf_name = fb_sname
+
+        normalized.append(
+            {
+                "id": str(raw.get("itemId") or raw.get("visitItemId") or f"vsi_{uuid.uuid4().hex[:10]}"),
+                "serviceId": resolved_sid,
+                "name": resolved_sname,
+                "price": round(resolved_price, 2),
+                "durationMinutes": max(5, resolved_dur),
+                "staffId": resolved_stf_id,
+                "staffName": resolved_stf_name,
+                "status": str(raw.get("status") or fallback_status),
+            }
+        )
+    return normalized
+
+
+def _read_existing_visit_services(apt: AppointmentModel) -> List[Dict[str, Any]]:
+    """Extracts structured visit services from AppointmentModel or synthesizes from top-level fields."""
+    try:
+        parsed = json.loads(apt.services_json) if getattr(apt, "services_json", None) else []
+        if isinstance(parsed, list):
+            items = [dict(x) for x in parsed if isinstance(x, dict)]
+            if items:
+                return items
+    except Exception:
+        pass
+    if (apt.service_name or "").strip():
+        return [
+            {
+                "id": f"vsi_{uuid.uuid4().hex[:10]}",
+                "serviceId": apt.service_id or "",
+                "name": apt.service_name,
+                "price": float(apt.price or 0.0),
+                "durationMinutes": int(apt.duration_minutes or 45),
+                "staffId": apt.staff_id or "",
+                "staffName": apt.staff_name or "",
+                "status": apt.status or "confirmed",
+            }
+        ]
+    return []
+
+
 @router.post("/appointments", tags=["Appointments"])
 def create_appointment(
     data: Dict[str, Any] = Body(...),
@@ -3833,6 +3935,53 @@ def create_appointment(
         allow_double_booking=allow_double_booking,
     )
 
+    raw_services_list = data.get("servicesList")
+    init_services: List[Dict[str, Any]] = []
+    if isinstance(raw_services_list, list) and raw_services_list:
+        init_services = _normalize_visit_services_list(
+            db,
+            salon.id,
+            raw_services_list,
+            fallback_staff_id=staff_id_val,
+            fallback_staff_name=staff_name_val,
+            fallback_status=str(data.get("status") or "confirmed"),
+        )
+    else:
+        init_services = _normalize_visit_services_list(
+            db,
+            salon.id,
+            [
+                {
+                    "serviceId": data.get("serviceId", ""),
+                    "name": data.get("serviceName", "Salon Service"),
+                    "price": data.get("price", 1500.0),
+                    "durationMinutes": int(data.get("durationMinutes") or 45),
+                    "staffId": staff_id_val,
+                    "staffName": staff_name_val,
+                    "status": data.get("status", "confirmed"),
+                }
+            ],
+            fallback_staff_id=staff_id_val,
+            fallback_staff_name=staff_name_val,
+            fallback_status=str(data.get("status") or "confirmed"),
+        )
+
+    combined_service_name = (
+        " + ".join(s["name"] for s in init_services if s.get("name"))
+        if init_services
+        else data.get("serviceName", "Salon Service")
+    )
+    combined_price = (
+        round(sum(float(s.get("price") or 0.0) for s in init_services), 2)
+        if isinstance(raw_services_list, list) and raw_services_list
+        else float(data.get("price") or 1500.0)
+    )
+    combined_duration = (
+        sum(int(s.get("durationMinutes") or 45) for s in init_services)
+        if isinstance(raw_services_list, list) and raw_services_list
+        else int(data.get("durationMinutes") or 45)
+    )
+
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
@@ -3842,17 +3991,18 @@ def create_appointment(
         customer_phone=data.get("customerPhone", ""),
         staff_id=staff_id_val,
         staff_name=staff_name_val,
-        service_id=data.get("serviceId", ""),
-        service_name=data.get("serviceName", "Salon Service"),
+        service_id=data.get("serviceId") or (init_services[0].get("serviceId", "") if init_services else ""),
+        service_name=combined_service_name,
         chair_number=chair_val,
         date=date_val,
         start_time=start_time_val,
         end_time=end_time_val,
         time=data.get("time") or start_time_val,
-        duration_minutes=int(data.get("durationMinutes") or 45),
-        price=float(data.get("price") or 1500.0),
+        duration_minutes=combined_duration,
+        price=combined_price,
         status=data.get("status", "confirmed"),
         source=data.get("source", "front_desk"),
+        services_json=json.dumps(init_services),
         notes=data.get("notes", ""),
     )
     db.add(apt)
@@ -3970,11 +4120,77 @@ def update_appointment(
         elif "startTime" in data:
             apt.time = start_time_val
     if "chairNumber" in data: apt.chair_number = int(data["chairNumber"])
-    if "serviceId" in data: apt.service_id = data["serviceId"]
-    if "serviceName" in data: apt.service_name = data["serviceName"]
-    if "price" in data: apt.price = float(data["price"])
+    if isinstance(data.get("servicesList"), list):
+        norm_services = _normalize_visit_services_list(
+            db,
+            salon.id,
+            data["servicesList"],
+            fallback_staff_id=apt.staff_id or "",
+            fallback_staff_name=apt.staff_name or "",
+            fallback_status=apt.status or "in_service",
+        )
+        apt.services_json = json.dumps(norm_services)
+        if norm_services:
+            apt.service_name = " + ".join(s["name"] for s in norm_services if s.get("name"))
+            apt.price = round(sum(float(s.get("price") or 0.0) for s in norm_services), 2)
+            apt.duration_minutes = sum(int(s.get("durationMinutes") or 45) for s in norm_services)
+    else:
+        if "serviceId" in data: apt.service_id = data["serviceId"]
+        if "serviceName" in data: apt.service_name = data["serviceName"]
+        if "price" in data: apt.price = float(data["price"])
     if "status" in data: apt.status = new_status
     if "notes" in data: apt.notes = data["notes"]
+
+    db.commit()
+    db.refresh(apt)
+    return apt.to_dict()
+
+
+@router.post("/appointments/{appointment_id}/services", tags=["Appointments"])
+def append_service_to_appointment(
+    appointment_id: str,
+    data: Dict[str, Any] = Body(...),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """Appends a new service with its own assigned stylist to an ongoing customer visit."""
+    user, salon = context
+    apt = db.query(AppointmentModel).filter(
+        AppointmentModel.id == appointment_id,
+        AppointmentModel.salon_id == salon.id,
+    ).first()
+    if not apt:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+    assert_record_branch_access(user, salon.id, apt.branch_id, db)
+
+    mark_prev_done = bool(data.get("markPreviousDone", True))
+    existing_services = _read_existing_visit_services(apt)
+    if mark_prev_done:
+        for item in existing_services:
+            if normalize_appt_status(item.get("status")) in ("confirmed", "in_service", "scheduled", "waiting"):
+                item["status"] = "done"
+
+    new_items = _normalize_visit_services_list(
+        db,
+        salon.id,
+        [data],
+        fallback_staff_id=apt.staff_id or "",
+        fallback_staff_name=apt.staff_name or "",
+        fallback_status=str(data.get("status") or "in_service"),
+    )
+    if not new_items:
+        raise HTTPException(status_code=400, detail="Valid service item is required.")
+
+    visit_services = [*existing_services, *new_items]
+    apt.services_json = json.dumps(visit_services)
+    apt.service_name = " + ".join(s["name"] for s in visit_services if s.get("name"))
+    apt.price = round(sum(float(s.get("price") or 0.0) for s in visit_services), 2)
+    apt.duration_minutes = sum(int(s.get("durationMinutes") or 45) for s in visit_services)
+    if apt.start_time:
+        start_m = parse_time_to_minutes(apt.start_time)
+        apt.end_time = minutes_to_24h(start_m + apt.duration_minutes)
+    if normalize_appt_status(apt.status) not in ("in_service", "completed"):
+        apt.status = "In-Service"
 
     db.commit()
     db.refresh(apt)
@@ -5953,9 +6169,9 @@ def get_reports_summary(
             qty = int(itm.get("quantity") or 1)
             line_rev = price * qty
             sname = str(itm.get("name") or "Salon Service").strip()
-            skey = str(itm.get("staffId") or itm.get("staffName") or inv.staff_id or inv.staff_name or "").strip()
+            is_service = itm.get("type") != "product"
 
-            if itm.get("type") == "product":
+            if not is_service:
                 product_revenue += line_rev
             else:
                 service_revenue += line_rev
@@ -5964,9 +6180,26 @@ def get_reports_summary(
                 entry["revenue"] = round(entry["revenue"] + line_rev, 2)
                 service_stats[sname] = entry
 
+            raw_staff_list = itm.get("staffList")
+            if isinstance(raw_staff_list, list) and len(raw_staff_list) > 0:
+                valid_entries = [e for e in raw_staff_list if isinstance(e, dict)]
+                share_rev = line_rev / max(1, len(valid_entries))
+                for st_entry in valid_entries:
+                    eid = str(st_entry.get("staffId") or "").strip()
+                    ename = str(st_entry.get("staffName") or "").strip().lower()
+                    ekey = eid or ename
+                    if ekey:
+                        staff_rev_map[ekey] = staff_rev_map.get(ekey, 0.0) + share_rev
+                        if is_service:
+                            staff_cnt_map[ekey] = staff_cnt_map.get(ekey, 0) + qty
+                continue
+
+            skey_id = str(itm.get("staffId") or "").strip()
+            skey_name = str(itm.get("staffName") or "").strip().lower()
+            skey = skey_id or skey_name or str(inv.staff_id or "").strip() or str(inv.staff_name or "").strip().lower()
             if skey:
                 staff_rev_map[skey] = staff_rev_map.get(skey, 0.0) + line_rev
-                if itm.get("type") != "product":
+                if is_service:
                     staff_cnt_map[skey] = staff_cnt_map.get(skey, 0) + qty
 
     sorted_services = sorted(service_stats.values(), key=lambda x: x["revenue"], reverse=True)
@@ -5974,8 +6207,15 @@ def get_reports_summary(
     # Staff performance & commissions
     staff_perf = []
     for st in staff_members:
-        st_rev = round(staff_rev_map.get(st.id, 0.0) or staff_rev_map.get(st.name, 0.0), 2)
-        st_cnt = staff_cnt_map.get(st.id, 0) or staff_cnt_map.get(st.name, 0)
+        st_name_key = (st.name or "").strip().lower()
+        st_rev = round(
+            staff_rev_map.get(st.id, 0.0)
+            + (staff_rev_map.get(st_name_key, 0.0) if st_name_key else 0.0),
+            2,
+        )
+        st_cnt = staff_cnt_map.get(st.id, 0) + (
+            staff_cnt_map.get(st_name_key, 0) if st_name_key else 0
+        )
         comm_rate = float(st.commission_rate or 10.0)
         comm_amount = round((st_rev * comm_rate) / 100.0, 2)
         staff_perf.append({

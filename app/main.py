@@ -269,6 +269,16 @@ def ensure_schema_compatibility():
                         else:
                             conn.execute(text(f"ALTER TABLE services ADD COLUMN {col_name} {col_type}"))
 
+        # Appointments services_json for multi-service / multi-stylist visit tracking
+        if "appointments" in tables:
+            apt_cols = [c["name"] for c in inspector.get_columns("appointments")]
+            if "services_json" not in apt_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE appointments ADD COLUMN IF NOT EXISTS services_json TEXT DEFAULT '[]'"))
+                    else:
+                        conn.execute(text("ALTER TABLE appointments ADD COLUMN services_json TEXT DEFAULT '[]'"))
+
         # Feedbacks customer_phone
         if "feedbacks" in tables:
             fb_cols = [c["name"] for c in inspector.get_columns("feedbacks")]

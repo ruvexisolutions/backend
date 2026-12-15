@@ -559,10 +559,31 @@ class AppointmentModel(Base):
     chair_number = Column(Integer, default=1)
     status = Column(String(32), default="confirmed")
     source = Column(String(32), default="website")
+    services_json = Column(Text, default="[]")
     notes = Column(Text, default="")
     created_at = Column(String(64), default=lambda: datetime.utcnow().isoformat())
 
     def to_dict(self):
+        services_list = []
+        try:
+            parsed = json.loads(self.services_json) if self.services_json else []
+            if isinstance(parsed, list):
+                services_list = [s for s in parsed if isinstance(s, dict)]
+        except Exception:
+            services_list = []
+        if not services_list and (self.service_name or "").strip():
+            services_list = [
+                {
+                    "id": self.service_id or "",
+                    "serviceId": self.service_id or "",
+                    "name": self.service_name,
+                    "price": float(self.price or 0.0),
+                    "durationMinutes": int(self.duration_minutes or 45),
+                    "staffId": self.staff_id or "",
+                    "staffName": self.staff_name or "",
+                    "status": self.status or "confirmed",
+                }
+            ]
         return {
             "id": self.id,
             "salonId": self.salon_id,
@@ -574,6 +595,7 @@ class AppointmentModel(Base):
             "staffName": self.staff_name,
             "serviceId": self.service_id,
             "serviceName": self.service_name,
+            "servicesList": services_list,
             "date": self.date,
             "startTime": self.start_time,
             "endTime": self.end_time,
