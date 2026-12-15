@@ -24,7 +24,7 @@ def ensure_schema_compatibility():
             try:
                 with engine.begin() as conn:
                     conn.execute(text("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check"))
-                    conn.execute(text("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('SALON_MANAGER', 'SALON_RECEPTIONIST', 'owner', 'manager', 'receptionist', 'admin', 'MASTER_ADMIN'))"))
+                    conn.execute(text("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('SALON_MANAGER', 'SALON_RECEPTIONIST', 'SALON_STAFF', 'owner', 'manager', 'receptionist', 'staff', 'stylist', 'admin', 'MASTER_ADMIN'))"))
             except Exception as ex:
                 print(f"[Users Check Constraint Migration] {ex}")
             
@@ -314,7 +314,7 @@ def ensure_schema_compatibility():
             except Exception as e_logo:
                 print(f"[Salons Logo Text Upgrade Notice] {e_logo}")
 
-        # Customers WhatsApp opt-in / service window columns
+        # Customers WhatsApp opt-in / service window / assigned_staff_id columns
         if "customers" in tables:
             cust_cols = [c["name"] for c in inspector.get_columns("customers")]
             true_val = "TRUE" if is_postgres else "1"
@@ -324,12 +324,32 @@ def ensure_schema_compatibility():
                     ("whatsapp_opt_in", f"BOOLEAN DEFAULT {true_val}"),
                     ("whatsapp_marketing_opt_in", f"BOOLEAN DEFAULT {true_val}"),
                     ("whatsapp_last_inbound_at", dt_type),
+                    ("assigned_staff_id", "VARCHAR(64) DEFAULT ''"),
                 ]:
                     if col_name not in cust_cols:
                         if is_postgres:
                             conn.execute(text(f"ALTER TABLE customers ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
                         else:
                             conn.execute(text(f"ALTER TABLE customers ADD COLUMN {col_name} {col_type}"))
+
+        # Salons & branches billing_mode columns
+        if "salons" in tables:
+            salon_cols = [c["name"] for c in inspector.get_columns("salons")]
+            if "billing_mode" not in salon_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE salons ADD COLUMN IF NOT EXISTS billing_mode VARCHAR(32) DEFAULT 'receptionist'"))
+                    else:
+                        conn.execute(text("ALTER TABLE salons ADD COLUMN billing_mode VARCHAR(32) DEFAULT 'receptionist'"))
+
+        if "branches" in tables:
+            branch_cols = [c["name"] for c in inspector.get_columns("branches")]
+            if "billing_mode" not in branch_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE branches ADD COLUMN IF NOT EXISTS billing_mode VARCHAR(32)"))
+                    else:
+                        conn.execute(text("ALTER TABLE branches ADD COLUMN billing_mode VARCHAR(32)"))
 
         # Inventory baseline_stock column & per-salon SKU uniqueness migration
         if "inventory" in tables:

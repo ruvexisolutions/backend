@@ -756,18 +756,113 @@ def is_master_admin_user(user: Optional[UserModel]) -> bool:
     return email_clean in allowed
 
 
-def serialize_user_effective(user: UserModel, db: Optional[Session] = None) -> Dict[str, Any]:
+def normalize_billing_mode(raw: Optional[str]) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("staff_self_billing", "staff", "self_billing", "self"):
+        return "staff_self_billing"
+    return "receptionist"
+
+
+def normalize_branch_billing_mode(raw: Optional[str]) -> Optional[str]:
+    val = str(raw or "").strip().lower()
+    if not val or val in ("inherit", "default", "salon", "none", "null"):
+        return None
+    return normalize_billing_mode(val)
+
+
+def resolve_effective_billing_mode(salon: SalonModel, branch_id: Optional[str], db: Session) -> str:
+    bid = (branch_id or "").strip()
+    if bid:
+        br = db.query(BranchModel).filter(
+            BranchModel.salon_id == salon.id,
+            BranchModel.id == bid,
+        ).first()
+        if br and (getattr(br, "billing_mode", None) or "").strip():
+            return normalize_billing_mode(br.billing_mode)
+    return normalize_billing_mode(getattr(salon, "billing_mode", None))
+
+
+def _normalize_user_role(user: UserModel) -> str:
+    if is_master_admin_user(user):
+        return "MASTER_ADMIN"
+    raw = (user.role or "").strip().upper()
+    if raw in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER"):
+        return "SALON_MANAGER"
+    if raw in ("SALON_STAFF", "STAFF", "STYLIST"):
+        return "SALON_STAFF"
+    return "SALON_RECEPTIONIST"
+
+
+def is_staff_user(user: Optional[UserModel]) -> bool:
+    if not user or is_master_admin_user(user):
+        return False
+    return (user.role or "").strip().upper() in ("SALON_STAFF", "STAFF", "STYLIST")
+
+
+def resolve_linked_staff_record(
+    db: Session,
+    user: UserModel,
+    salon_id: str,
+    branch_id: Optional[str] = None,
+) -> Optional[StaffModel]:
+    """Resolves the StaffModel row corresponding to a logged-in user within their branch/salon."""
+    staff_q = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
+    target_branch = (branch_id or getattr(user, "branch_id", None) or "").strip()
+    scoped = (
+        [st for st in staff_q if (st.branch_id or "").strip() == target_branch]
+        if target_branch
+        else []
+    )
+    search_pool = scoped if scoped else staff_q
+
+    email_clean = (user.email or "").strip().lower()
+    if email_clean:
+        for st in search_pool:
+            if (st.email or "").strip().lower() == email_clean:
+                return st
+
+    phone_digits = "".join(c for c in (user.phone or "") if c.isdigit())
+    if len(phone_digits) >= 10:
+        tail = phone_digits[-10:]
+        for st in search_pool:
+            st_digits = "".join(c for c in (st.phone or "") if c.isdigit())
+            if len(st_digits) >= 10 and st_digits[-10:] == tail:
+                return st
+
+    name_clean = (user.name or "").strip().lower()
+    if name_clean:
+        for st in search_pool:
+            if (st.name or "").strip().lower() == name_clean:
+                return st
+    return None
+
+
+def serialize_user_effective(
+    user: UserModel,
+    db: Optional[Session] = None,
+    salon: Optional[SalonModel] = None,
+) -> Dict[str, Any]:
     d = user.to_dict()
     if is_master_admin_user(user):
         d["role"] = "MASTER_ADMIN"
-    if not d.get("branchId") and db and user.salon_id and user.email:
+    if not d.get("branchId") and db and user.salon_id:
         try:
-            stf = db.query(StaffModel).filter(
-                StaffModel.salon_id == user.salon_id,
-                StaffModel.email.ilike(user.email.strip())
-            ).first()
+            stf = resolve_linked_staff_record(db, user, user.salon_id)
             if stf and stf.branch_id:
                 d["branchId"] = stf.branch_id
+        except Exception:
+            pass
+    if db and user.salon_id:
+        try:
+            linked_st = resolve_linked_staff_record(db, user, user.salon_id, branch_id=d.get("branchId"))
+            if linked_st:
+                d["staffId"] = linked_st.id
+                d["staffName"] = linked_st.name
+            salon_obj = salon or db.query(SalonModel).filter(SalonModel.id == user.salon_id).first()
+            if salon_obj:
+                d["effectiveBillingMode"] = resolve_effective_billing_mode(
+                    salon_obj, d.get("branchId"), db
+                )
         except Exception:
             pass
     return d
@@ -819,13 +914,9 @@ def resolve_user_branch_id(user: UserModel, salon_id: str, db: Session) -> Optio
     if assigned:
         return assigned
     if not is_manager_or_admin(user):
-        if user.email:
-            staff_rec = db.query(StaffModel).filter(
-                StaffModel.salon_id == salon_id,
-                StaffModel.email.ilike(user.email.strip()),
-            ).first()
-            if staff_rec and (staff_rec.branch_id or "").strip():
-                return staff_rec.branch_id.strip()
+        linked_st = resolve_linked_staff_record(db, user, salon_id)
+        if linked_st and (linked_st.branch_id or "").strip():
+            return linked_st.branch_id.strip()
         return _get_primary_branch_id(salon_id, db)
     return None
 
@@ -914,9 +1005,208 @@ def filter_branch_scoped_records(records: list, branch_id: Optional[str]) -> lis
     return [r for r in records if (getattr(r, "branch_id", None) or "").strip() == branch_id]
 
 
-def serialize_salon_for_role(salon: SalonModel, user: UserModel) -> Dict[str, Any]:
+def _is_appointment_owned_by_staff(
+    apt: AppointmentModel,
+    linked_staff: Optional[StaffModel],
+) -> bool:
+    if not linked_staff:
+        return False
+    st_id = linked_staff.id
+    st_name = (linked_staff.name or "").strip().lower()
+    if (apt.staff_id or "").strip() == st_id:
+        return True
+    if st_name and (apt.staff_name or "").strip().lower() == st_name:
+        return True
+    try:
+        parsed = json.loads(apt.services_json) if apt.services_json else []
+        if isinstance(parsed, list):
+            for srv in parsed:
+                if not isinstance(srv, dict):
+                    continue
+                if str(srv.get("staffId") or "").strip() == st_id:
+                    return True
+                if st_name and str(srv.get("staffName") or "").strip().lower() == st_name:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_invoice_owned_by_staff(
+    inv: InvoiceModel,
+    linked_staff: Optional[StaffModel],
+    user: UserModel,
+) -> bool:
+    if not linked_staff:
+        return False
+    st_id = linked_staff.id
+    st_name = (linked_staff.name or "").strip().lower()
+    if (inv.staff_id or "").strip() == st_id:
+        return True
+    if st_name and (inv.staff_name or "").strip().lower() == st_name:
+        return True
+    if getattr(inv, "verified_by_user_id", None) == user.id:
+        return True
+    try:
+        items = json.loads(inv.items_json) if inv.items_json else []
+        if isinstance(items, list):
+            for itm in items:
+                if not isinstance(itm, dict):
+                    continue
+                if str(itm.get("staffId") or "").strip() == st_id:
+                    return True
+                if st_name and str(itm.get("staffName") or "").strip().lower() == st_name:
+                    return True
+                slist = itm.get("staffList")
+                if isinstance(slist, list):
+                    for entry in slist:
+                        if isinstance(entry, dict):
+                            if str(entry.get("staffId") or "").strip() == st_id:
+                                return True
+                            if st_name and str(entry.get("staffName") or "").strip().lower() == st_name:
+                                return True
+    except Exception:
+        pass
+    return False
+
+
+def _phone_tail10(val: Optional[str]) -> str:
+    digits = "".join(c for c in (val or "") if c.isdigit())
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def _filter_feedbacks_for_scope(
+    feedbacks: list,
+    *,
+    is_staff: bool,
+    linked_staff: Optional[StaffModel],
+    scoped_customers: list,
+    all_salon_customers: list,
+    scoped_staff: list,
+) -> list:
+    if is_staff:
+        st_name_low = (linked_staff.name.strip().lower() if linked_staff and linked_staff.name else "")
+        my_phones = {_phone_tail10(c.phone) for c in scoped_customers if _phone_tail10(c.phone)}
+        return [
+            fb for fb in feedbacks
+            if (
+                (st_name_low and (getattr(fb, "staff_name", "") or "").strip().lower() == st_name_low)
+                or (_phone_tail10(getattr(fb, "customer_phone", None)) in my_phones)
+            )
+        ]
+    all_phones = {_phone_tail10(c.phone) for c in all_salon_customers if _phone_tail10(c.phone)}
+    branch_phones = {_phone_tail10(c.phone) for c in scoped_customers if _phone_tail10(c.phone)}
+    branch_staff_names = {st.name.strip().lower() for st in scoped_staff if st.name}
+    return [
+        fb for fb in feedbacks
+        if (
+            not _phone_tail10(getattr(fb, "customer_phone", None))
+            or _phone_tail10(getattr(fb, "customer_phone", None)) not in all_phones
+            or _phone_tail10(getattr(fb, "customer_phone", None)) in branch_phones
+        )
+        and (
+            not getattr(fb, "staff_name", None)
+            or fb.staff_name.strip().lower() in branch_staff_names
+        )
+    ]
+
+
+def _build_staff_customer_ownership_sets(
+    db: Session,
+    salon_id: str,
+    branch_id: Optional[str],
+    linked_staff: Optional[StaffModel],
+    user: UserModel,
+    *,
+    appts: Optional[list] = None,
+    invoices: Optional[list] = None,
+) -> tuple[set[str], set[str]]:
+    if not linked_staff:
+        return set(), set()
+    all_appts = appts if appts is not None else db.query(AppointmentModel).filter(AppointmentModel.salon_id == salon_id).all()
+    all_invoices = invoices if invoices is not None else db.query(InvoiceModel).filter(InvoiceModel.salon_id == salon_id).all()
+    if branch_id:
+        all_appts = filter_branch_scoped_records(all_appts, branch_id)
+        all_invoices = filter_branch_scoped_records(all_invoices, branch_id)
+    owned_cids: set[str] = set()
+    owned_phones: set[str] = set()
+    for apt in all_appts:
+        if _is_appointment_owned_by_staff(apt, linked_staff):
+            if apt.customer_id and apt.customer_id != "cst_walkin":
+                owned_cids.add(apt.customer_id)
+            t10 = _phone_tail10(apt.customer_phone)
+            if t10:
+                owned_phones.add(t10)
+    for inv in all_invoices:
+        if _is_invoice_owned_by_staff(inv, linked_staff, user):
+            if inv.customer_id and inv.customer_id != "cst_walkin":
+                owned_cids.add(inv.customer_id)
+            t10 = _phone_tail10(inv.customer_phone)
+            if t10:
+                owned_phones.add(t10)
+    return owned_cids, owned_phones
+
+
+def _is_customer_owned_by_staff(
+    cust: CustomerModel,
+    linked_staff: Optional[StaffModel],
+    owned_cids: set[str],
+    owned_phones: set[str],
+) -> bool:
+    if not linked_staff:
+        return False
+    if (getattr(cust, "assigned_staff_id", "") or "").strip() == linked_staff.id:
+        return True
+    st_name = (linked_staff.name or "").strip().lower()
+    if st_name and (cust.preferred_staff or "").strip().lower() == st_name:
+        return True
+    if cust.id in owned_cids:
+        return True
+    t10 = _phone_tail10(cust.phone)
+    if t10 and t10 in owned_phones:
+        return True
+    return False
+
+
+def assert_billing_mode_allows_caller(
+    user: UserModel,
+    salon: SalonModel,
+    branch_id: Optional[str],
+    db: Session,
+) -> Optional[StaffModel]:
+    """
+    Validates checkout/billing authorization under the branch's effective billing mode.
+    Returns the caller's linked StaffModel when user is SALON_STAFF, otherwise None.
+    """
+    if not is_staff_user(user):
+        return None
+    mode = resolve_effective_billing_mode(salon, branch_id, db)
+    if mode != "staff_self_billing":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staff self-billing is disabled for this branch. Please forward checkout to the Front Desk Receptionist.",
+        )
+    linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=branch_id)
+    if not linked_st:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your stylist profile could not be matched in this branch for self-billing.",
+        )
+    return linked_st
+
+
+def serialize_salon_for_role(
+    salon: SalonModel,
+    user: UserModel,
+    *,
+    db: Optional[Session] = None,
+    branch_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Strips manager-only banking, subscription, and WhatsApp config from non-manager responses."""
     data = salon.to_dict()
+    if db is not None:
+        eff_branch = branch_id or resolve_user_branch_id(user, salon.id, db)
+        data["effectiveBillingMode"] = resolve_effective_billing_mode(salon, eff_branch, db)
     if not is_manager_or_admin(user):
         for key in (
             "bankAccountName",
@@ -976,12 +1266,10 @@ def get_bootstrap_data(
     customers_q = db.query(CustomerModel).filter(CustomerModel.salon_id == salon_id).all()
     filtered_customers = filter_branch_scoped_records(customers_q, auth_branch_id)
     filtered_customers = filter_out_staff_customers(db, salon_id, filtered_customers)
-    customers = [c.to_dict() for c in filtered_customers]
     services_query = db.query(ServiceModel).filter(ServiceModel.salon_id == salon_id).all()
     services = [s.to_dict(branch_id=auth_branch_id) for s in services_query]
     staff_q = db.query(StaffModel).filter(StaffModel.salon_id == salon_id).all()
     filtered_staff = filter_branch_scoped_records(staff_q, auth_branch_id)
-    staff = [serialize_staff_for_role(st, user) for st in filtered_staff]
     inventory = [
         serialize_inventory_for_role(i, user)
         for i in db.query(InventoryModel).filter(InventoryModel.salon_id == salon_id).all()
@@ -992,20 +1280,57 @@ def get_bootstrap_data(
         .order_by(AppointmentModel.start_time.asc())
         .all()
     )
-    appointments = [a.to_dict() for a in filter_branch_scoped_records(appts_q, auth_branch_id)]
+    filtered_appts = filter_branch_scoped_records(appts_q, auth_branch_id)
     invoices_q = (
         db.query(InvoiceModel)
         .filter(InvoiceModel.salon_id == salon_id)
         .order_by(InvoiceModel.id.desc())
         .all()
     )
-    invoices = [inv.to_dict() for inv in filter_branch_scoped_records(invoices_q, auth_branch_id)]
+    filtered_invoices = filter_branch_scoped_records(invoices_q, auth_branch_id)
+
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon_id, branch_id=auth_branch_id)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon_id, auth_branch_id, linked_st, user,
+            appts=filtered_appts, invoices=filtered_invoices,
+        )
+        filtered_appts = [a for a in filtered_appts if _is_appointment_owned_by_staff(a, linked_st)]
+        filtered_invoices = [inv for inv in filtered_invoices if _is_invoice_owned_by_staff(inv, linked_st, user)]
+        filtered_customers = [
+            c for c in filtered_customers
+            if _is_customer_owned_by_staff(c, linked_st, owned_cids, owned_phones)
+        ]
+        filtered_staff = [linked_st] if linked_st else []
+
+    customers = [c.to_dict() for c in filtered_customers]
+    staff = [serialize_staff_for_role(st, user) for st in filtered_staff]
+    appointments = [a.to_dict() for a in filtered_appts]
+    invoices = [inv.to_dict() for inv in filtered_invoices]
 
     all_followups = db.query(FollowUpModel).filter(FollowUpModel.salon_id == salon_id).all()
     all_feedbacks = db.query(FeedbackModel).filter(FeedbackModel.salon_id == salon_id).all()
-    if auth_branch_id:
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon_id, branch_id=auth_branch_id)
+        my_cust_ids = {c.id for c in filtered_customers}
+        followups = [
+            flw.to_dict()
+            for flw in all_followups
+            if flw.customer_id and flw.customer_id in my_cust_ids
+        ]
+        feedbacks = [
+            fb.to_dict()
+            for fb in _filter_feedbacks_for_scope(
+                all_feedbacks,
+                is_staff=True,
+                linked_staff=linked_st,
+                scoped_customers=filtered_customers,
+                all_salon_customers=customers_q,
+                scoped_staff=filtered_staff,
+            )
+        ]
+    elif auth_branch_id:
         branch_cust_ids = {c.id for c in filtered_customers}
-        branch_staff_names = {st.name.strip().lower() for st in filtered_staff if st.name}
         all_salon_cust_ids = {c.id for c in customers_q}
         followups = [
             flw.to_dict()
@@ -1014,10 +1339,13 @@ def get_bootstrap_data(
         ]
         feedbacks = [
             fb.to_dict()
-            for fb in all_feedbacks
-            if (
-                (not fb.customer_id or fb.customer_id not in all_salon_cust_ids or fb.customer_id in branch_cust_ids)
-                and (not getattr(fb, "staff_name", None) or fb.staff_name.strip().lower() in branch_staff_names)
+            for fb in _filter_feedbacks_for_scope(
+                all_feedbacks,
+                is_staff=False,
+                linked_staff=None,
+                scoped_customers=filtered_customers,
+                all_salon_customers=customers_q,
+                scoped_staff=filtered_staff,
             )
         ]
     else:
@@ -1025,8 +1353,8 @@ def get_bootstrap_data(
         feedbacks = [fb.to_dict() for fb in all_feedbacks]
 
     return {
-        "salon": serialize_salon_for_role(salon, user),
-        "user": serialize_user_effective(user, db=db) if user else None,
+        "salon": serialize_salon_for_role(salon, user, db=db, branch_id=auth_branch_id),
+        "user": serialize_user_effective(user, db=db, salon=salon),
         "customers": customers,
         "services": services,
         "staff": staff,
@@ -1083,13 +1411,7 @@ def login(request: Request, payload: Dict[str, Any] = Body(...), db: Session = D
 
     user_email = (user.email or "").strip().lower()
 
-    raw_role = (user.role or "").upper()
-    if is_master_admin_user(user):
-        normalized_role = "MASTER_ADMIN"
-    elif raw_role in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER"):
-        normalized_role = "SALON_MANAGER"
-    else:
-        normalized_role = "SALON_RECEPTIONIST"
+    normalized_role = _normalize_user_role(user)
 
     token = create_access_token({
         "sub": user.id,
@@ -1103,8 +1425,8 @@ def login(request: Request, payload: Dict[str, Any] = Body(...), db: Session = D
     return {
         "success": True,
         "token": token,
-        "user": serialize_user_effective(user, db=db),
-        "salon": salon.to_dict(),
+        "user": serialize_user_effective(user, db=db, salon=salon),
+        "salon": serialize_salon_for_role(salon, user, db=db),
     }
 
 
@@ -1225,11 +1547,7 @@ async def google_oauth_login(request: Request, payload: Dict[str, Any] = Body(..
             db.commit()
             db.refresh(user)
 
-    raw_role = (user.role or "").upper()
-    normalized_role = (
-        "MASTER_ADMIN" if is_master_admin_user(user)
-        else ("SALON_MANAGER" if raw_role in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER") else "SALON_RECEPTIONIST")
-    )
+    normalized_role = _normalize_user_role(user)
     token = create_access_token({
         "sub": user.id,
         "email": user.email,
@@ -1243,8 +1561,8 @@ async def google_oauth_login(request: Request, payload: Dict[str, Any] = Body(..
         "success": True,
         "isNewUser": is_new_user,
         "token": token,
-        "user": serialize_user_effective(user, db=db),
-        "salon": salon.to_dict(),
+        "user": serialize_user_effective(user, db=db, salon=salon),
+        "salon": serialize_salon_for_role(salon, user, db=db),
     }
 
 
@@ -1385,7 +1703,10 @@ def get_current_user_me(
     db: Session = Depends(get_db)
 ):
     user, salon = context
-    return {"user": serialize_user_effective(user, db=db), "salon": salon.to_dict()}
+    return {
+        "user": serialize_user_effective(user, db=db, salon=salon),
+        "salon": serialize_salon_for_role(salon, user, db=db),
+    }
 
 
 @router.post("/auth/forgot-password", tags=["Auth"])
@@ -1689,11 +2010,7 @@ def verify_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), db
     if not salon:
         raise HTTPException(status_code=404, detail="Salon workspace not found")
 
-    raw_role = (user.role or "").upper()
-    normalized_role = (
-        "MASTER_ADMIN" if is_master_admin_user(user)
-        else ("SALON_MANAGER" if raw_role in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER") else "SALON_RECEPTIONIST")
-    )
+    normalized_role = _normalize_user_role(user)
 
     token = create_access_token({
         "sub": user.id,
@@ -1708,8 +2025,8 @@ def verify_manager_otp(request: Request, payload: Dict[str, Any] = Body(...), db
     return {
         "success": True,
         "token": token,
-        "user": serialize_user_effective(user, db),
-        "salon": salon.to_dict(),
+        "user": serialize_user_effective(user, db=db, salon=salon),
+        "salon": serialize_salon_for_role(salon, user, db=db),
     }
 
 
@@ -1744,14 +2061,24 @@ def _parse_invitation_target(raw_target: str) -> tuple[str, Optional[str], Optio
     return ("email", val.lower() or None, None)
 
 
+def _normalize_invitation_role(raw_role: Optional[str]) -> str:
+    val = str(raw_role or "").strip().upper()
+    if val in ("SALON_STAFF", "STAFF", "STYLIST"):
+        return "SALON_STAFF"
+    # Unrecognized or privileged roles safely fall back to SALON_RECEPTIONIST (prevent privilege escalation)
+    return "SALON_RECEPTIONIST"
+
+
 @router.post("/invitations", tags=["Invitations"])
 def create_receptionist_invitation(
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_salon_manager),
     db: Session = Depends(get_db)
 ):
-    """Salon Manager creates a single-use, hashed-token invitation for a receptionist via email or phone number."""
+    """Salon Manager creates a single-use, hashed-token invitation for a receptionist or stylist via email or phone."""
     user, salon = context
+    invite_role = _normalize_invitation_role(payload.get("role"))
+    role_label = "Stylist / Staff" if invite_role == "SALON_STAFF" else "Front Desk Receptionist"
     raw_email = (payload.get("email") or "").strip().lower()
     raw_phone = (payload.get("phone") or "").strip()
     raw_contact = (payload.get("contact") or payload.get("identifier") or "").strip()
@@ -1863,7 +2190,7 @@ def create_receptionist_invitation(
         salon_id=salon.id,
         branch_id=branch_id,
         email=invite_target,
-        role="SALON_RECEPTIONIST",
+        role=invite_role,
         token=token_hash,
         expires_at=datetime.utcnow() + timedelta(hours=48),
         is_accepted=False,
@@ -1887,23 +2214,25 @@ def create_receptionist_invitation(
     inv_dict = invitation.to_dict()
     inv_dict["token"] = raw_invite_token  # Returned once at creation time for manager share link
     inv_dict["inviteType"] = invite_type
+    inv_dict["role"] = invite_role
     if invite_type == "phone":
         inv_dict["phone"] = phone_digits
 
     if invite_type == "email":
         msg = (
-            f"Receptionist invitation emailed to {email} via Resend. Valid for 48 hours."
+            f"{role_label} invitation emailed to {email} via Resend. Valid for 48 hours."
             if email_result.get("sent")
-            else f"Receptionist invitation generated for {email} (email delivery pending: {email_result.get('error')})."
+            else f"{role_label} invitation generated for {email} (email delivery pending: {email_result.get('error')})."
         )
     else:
-        msg = f"Front Desk invite link generated for {raw_phone or phone_digits}. Share it so they can add their recovery email and set a password."
+        msg = f"{role_label} invite link generated for {raw_phone or phone_digits}. Share it so they can add their recovery email and set a password."
 
     return {
         "success": True,
         "invitation": inv_dict,
         "inviteUrl": f"/join/{raw_invite_token}",
         "inviteType": invite_type,
+        "role": invite_role,
         "phone": phone_digits if invite_type == "phone" else None,
         "emailSent": bool(email_result.get("sent")),
         "emailError": email_result.get("error"),
@@ -1935,13 +2264,14 @@ def get_invitation_details(token: str, request: Request, db: Session = Depends(g
 
     invite_type, invited_email, invited_phone = _parse_invitation_target(invitation.email)
 
+    invite_role = _normalize_invitation_role(getattr(invitation, "role", None))
     return {
         "valid": True,
         "email": invited_email,
         "phone": invited_phone,
         "inviteType": invite_type,
         "requiresEmail": invite_type == "phone",
-        "role": "SALON_RECEPTIONIST",
+        "role": invite_role,
         "salonName": salon.name if salon else "Ruvexi Studio",
         "branchName": branch.name if branch else (salon.branch if salon else "Main Branch"),
         "expiresAt": invitation.expires_at.isoformat(),
@@ -2206,15 +2536,47 @@ def accept_receptionist_invitation(
         db.rollback()
         raise HTTPException(status_code=400, detail="Invitation link is invalid, expired, or has already been used")
 
+    target_role = _normalize_invitation_role(getattr(invitation, "role", None))
+    is_stylist_invite = target_role == "SALON_STAFF"
+
+    def _find_matching_staff() -> Optional[StaffModel]:
+        all_salon_st = db.query(StaffModel).filter(StaffModel.salon_id == salon.id).all()
+        for st in all_salon_st:
+            if clean_email and (st.email or "").strip().lower() == clean_email:
+                return st
+        phone_t10 = _phone_tail10(phone or invited_phone)
+        if phone_t10:
+            for st in all_salon_st:
+                if _phone_tail10(st.phone) == phone_t10:
+                    return st
+        return None
+
     if existing_user:
-        existing_user.role = "SALON_RECEPTIONIST"
+        existing_user.role = target_role
         existing_user.branch_id = branch_id
-        existing_staff = db.query(StaffModel).filter(
-            StaffModel.salon_id == salon.id,
-            StaffModel.email == clean_email
-        ).first()
+        existing_staff = _find_matching_staff()
         if existing_staff:
             existing_staff.branch_id = branch_id
+            if clean_email and not (existing_staff.email or "").strip():
+                existing_staff.email = clean_email
+            if phone and not (existing_staff.phone or "").strip():
+                existing_staff.phone = phone
+        elif is_stylist_invite:
+            db.add(StaffModel(
+                id=f"stf_{uuid.uuid4().hex[:12]}",
+                salon_id=salon.id,
+                branch_id=branch_id,
+                name=existing_user.name,
+                email=clean_email,
+                phone=phone,
+                role="Stylist",
+                commission_rate=0.0,
+                is_clocked_in=True,
+                clocked_in_at=(datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%I:%M %p"),
+                avatar=(existing_user.name or "S")[0].upper(),
+                specialties_json=json.dumps(["Hair Specialist"]),
+                status="clocked_in",
+            ))
         db.commit()
         db.refresh(existing_user)
 
@@ -2222,7 +2584,7 @@ def accept_receptionist_invitation(
             "sub": existing_user.id,
             "email": existing_user.email,
             "name": existing_user.name,
-            "role": "SALON_RECEPTIONIST",
+            "role": target_role,
             "salon_id": salon.id,
             "branch_id": branch_id,
             "tv": int(getattr(existing_user, "token_version", 1) or 1),
@@ -2230,9 +2592,9 @@ def accept_receptionist_invitation(
         return {
             "success": True,
             "token": auth_token,
-            "user": serialize_user_effective(existing_user, db),
-            "salon": salon.to_dict(),
-            "message": f"Welcome back, {existing_user.name}! Your Front Desk branch access has been updated."
+            "user": serialize_user_effective(existing_user, db, salon=salon),
+            "salon": serialize_salon_for_role(salon, existing_user, db=db, branch_id=branch_id),
+            "message": f"Welcome back, {existing_user.name}! Your {'Stylist Self-Billing' if is_stylist_invite else 'Front Desk'} branch access has been updated."
         }
 
     new_user = UserModel(
@@ -2242,16 +2604,13 @@ def accept_receptionist_invitation(
         name=name,
         email=clean_email,
         phone=phone,
-        role="SALON_RECEPTIONIST",
+        role=target_role,
         password_hash=hash_password(password),
         avatar=name[0].upper()
     )
     db.add(new_user)
 
-    existing_staff = db.query(StaffModel).filter(
-        StaffModel.salon_id == salon.id,
-        StaffModel.email == clean_email
-    ).first()
+    existing_staff = _find_matching_staff()
     if not existing_staff:
         new_staff = StaffModel(
             id=f"stf_{uuid.uuid4().hex[:12]}",
@@ -2260,17 +2619,21 @@ def accept_receptionist_invitation(
             name=name,
             email=clean_email,
             phone=phone,
-            role="Salon Receptionist",
+            role="Stylist" if is_stylist_invite else "Salon Receptionist",
             commission_rate=0.0,
             is_clocked_in=True,
             clocked_in_at=(datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%I:%M %p"),
             avatar=name[0].upper(),
-            specialties_json=json.dumps(["Front Desk POS", "Guest Management"]),
+            specialties_json=json.dumps(["Hair Specialist"] if is_stylist_invite else ["Front Desk POS", "Guest Management"]),
             status="clocked_in"
         )
         db.add(new_staff)
     else:
         existing_staff.branch_id = branch_id
+        if clean_email and not (existing_staff.email or "").strip():
+            existing_staff.email = clean_email
+        if phone and not (existing_staff.phone or "").strip():
+            existing_staff.phone = phone
 
     db.commit()
     db.refresh(new_user)
@@ -2279,7 +2642,7 @@ def accept_receptionist_invitation(
         "sub": new_user.id,
         "email": new_user.email,
         "name": new_user.name,
-        "role": "SALON_RECEPTIONIST",
+        "role": target_role,
         "salon_id": salon.id,
         "branch_id": branch_id,
         "tv": int(getattr(new_user, "token_version", 1) or 1),
@@ -2288,9 +2651,9 @@ def accept_receptionist_invitation(
     return {
         "success": True,
         "token": auth_token,
-        "user": new_user.to_dict(),
-        "salon": salon.to_dict(),
-        "message": f"Welcome to {salon.name}! Your Front Desk account is ready."
+        "user": serialize_user_effective(new_user, db, salon=salon),
+        "salon": serialize_salon_for_role(salon, new_user, db=db, branch_id=branch_id),
+        "message": f"Welcome to {salon.name}! Your {'Stylist' if is_stylist_invite else 'Front Desk'} account is ready."
     }
 
 
@@ -2468,10 +2831,11 @@ def verify_subscription_payment(
 # ============================================================================
 @router.get("/salon", tags=["Salon"])
 def get_salon(
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon)
+    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    db: Session = Depends(get_db),
 ):
     user, salon = context
-    return serialize_salon_for_role(salon, user)
+    return serialize_salon_for_role(salon, user, db=db)
 
 
 @router.put("/salon", tags=["Salon"])
@@ -2510,6 +2874,9 @@ def update_salon(
     if "email" in data: salon.email = data["email"]
     if "address" in data: salon.address = data["address"]
     if "timing" in data: salon.timing = data["timing"]
+    if "billingMode" in data or "billing_mode" in data:
+        raw_mode = data.get("billingMode") if "billingMode" in data else data.get("billing_mode")
+        salon.billing_mode = normalize_billing_mode(raw_mode)
     if "logoUrl" in data:
         raw_logo = str(data["logoUrl"] or "")
         if raw_logo.startswith("data:") and len(raw_logo) > 4_200_000:
@@ -2581,16 +2948,14 @@ def get_branches(
     raw_role = (user.role or "").upper()
     is_admin = is_master_admin_user(user) or raw_role in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER")
 
-    # If the user is a receptionist, lock output strictly to their assigned branch
+    # If the user is non-manager (receptionist or staff), lock output strictly to their assigned branch
+    def _serialize_branch(b: BranchModel) -> Dict[str, Any]:
+        bd = b.to_dict()
+        bd["effectiveBillingMode"] = normalize_billing_mode(b.billing_mode or salon.billing_mode)
+        return bd
+
     if not is_admin:
-        assigned_branch_id = user.branch_id
-        if not assigned_branch_id:
-            staff_rec = db.query(StaffModel).filter(
-                StaffModel.salon_id == salon.id,
-                StaffModel.email.ilike(user.email)
-            ).first()
-            if staff_rec and staff_rec.branch_id:
-                assigned_branch_id = staff_rec.branch_id
+        assigned_branch_id = resolve_user_branch_id(user, salon.id, db)
 
         if assigned_branch_id:
             branches = db.query(BranchModel).filter(
@@ -2598,13 +2963,13 @@ def get_branches(
                 (BranchModel.id == assigned_branch_id) | (BranchModel.name.ilike(assigned_branch_id))
             ).all()
             if branches:
-                return [b.to_dict() for b in branches]
+                return [_serialize_branch(b) for b in branches]
 
         first_branch = db.query(BranchModel).filter(
             BranchModel.salon_id == salon.id
         ).order_by(BranchModel.created_at.asc()).first()
         if first_branch:
-            return [first_branch.to_dict()]
+            return [_serialize_branch(first_branch)]
 
     branches = db.query(BranchModel).filter(BranchModel.salon_id == salon.id).all()
     if not branches:
@@ -2622,7 +2987,7 @@ def get_branches(
         db.commit()
         db.refresh(default_branch)
         branches = [default_branch]
-    return [b.to_dict() for b in branches]
+    return [_serialize_branch(b) for b in branches]
 
 
 @router.post("/branches", tags=["Branches"])
@@ -2661,10 +3026,16 @@ def create_branch(
         branch.upi_id = raw_branch_upi
         branch.upi_enabled = True
     branch.upi_payee_name = str(data.get("upiPayeeName") or "").strip() or None
+    # Optional per-branch billing mode override
+    raw_bm = data.get("billingMode") if "billingMode" in data else data.get("billing_mode")
+    if raw_bm is not None:
+        branch.billing_mode = normalize_branch_billing_mode(raw_bm)
     db.add(branch)
     db.commit()
     db.refresh(branch)
-    return branch.to_dict()
+    res_b = branch.to_dict()
+    res_b["effectiveBillingMode"] = normalize_billing_mode(branch.billing_mode or salon.billing_mode)
+    return res_b
 
 
 @router.put("/branches/{branch_id}", tags=["Branches"])
@@ -2706,10 +3077,14 @@ def update_branch(
             if bool(v) and not branch.upi_id:
                 raise HTTPException(status_code=400, detail="Cannot enable UPI for branch without configuring a valid UPI ID.")
             branch.upi_enabled = bool(v)
+        elif k in ("billingMode", "billing_mode"):
+            branch.billing_mode = normalize_branch_billing_mode(v)
 
     db.commit()
     db.refresh(branch)
-    return branch.to_dict()
+    res_b = branch.to_dict()
+    res_b["effectiveBillingMode"] = normalize_billing_mode(branch.billing_mode or salon.billing_mode)
+    return res_b
 
 
 @router.delete("/branches/{branch_id}", tags=["Branches"])
@@ -2749,6 +3124,15 @@ def get_customers(
     )
     customers = filter_branch_scoped_records(customers, effective_branch_id)
     customers = filter_out_staff_customers(db, salon.id, customers)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon.id, effective_branch_id, linked_st, user
+        )
+        customers = [
+            c for c in customers
+            if _is_customer_owned_by_staff(c, linked_st, owned_cids, owned_phones)
+        ]
     return [c.to_dict() for c in customers]
 
 
@@ -2762,6 +3146,16 @@ def create_customer(
     effective_branch_id = resolve_write_branch_id(
         user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
+    linked_staff = (
+        resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        if is_staff_user(user)
+        else None
+    )
+    if is_staff_user(user) and not linked_staff:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your staff profile is not linked to this branch.",
+        )
     phone_input = str(data.get("phone", "")).strip()
     digits = "".join(filter(str.isdigit, phone_input))
     email_input = str(data.get("email") or "").strip()
@@ -2787,6 +3181,15 @@ def create_customer(
         ).first()
         if existing:
             assert_record_branch_access(user, salon.id, existing.branch_id, db)
+            if is_staff_user(user):
+                owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                    db, salon.id, effective_branch_id, linked_staff, user
+                )
+                if not _is_customer_owned_by_staff(existing, linked_staff, owned_cids, owned_phones):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="This client is assigned to another stylist in your branch.",
+                    )
             if data.get("updateExisting") or data.get("merge"):
                 if data.get("name"): existing.name = data["name"]
                 if data.get("email"): existing.email = data["email"]
@@ -2819,7 +3222,14 @@ def create_customer(
         tags_json=json.dumps(tags),
         notes=data.get("notes", ""),
         last_service=data.get("lastService", ""),
-        preferred_staff=data.get("preferredStaff", ""),
+        preferred_staff=(
+            (data.get("preferredStaff") or (linked_staff.name if linked_staff else ""))
+            if is_staff_user(user)
+            else data.get("preferredStaff", "")
+        ),
+        assigned_staff_id=(
+            linked_staff.id if (is_staff_user(user) and linked_staff) else str(data.get("assignedStaffId") or "")
+        ),
         vip_tier=data.get("vipTier", "Silver Member"),
         formula_notes=data.get("formulaNotes", ""),
         patch_test_status=data.get("patchTestStatus", "Verified Safe"),
@@ -2873,6 +3283,11 @@ def import_customers(
 ):
     """Bulk imports client profiles with phone duplicate detection and optional merge strategy."""
     user, salon = context
+    if is_staff_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staff accounts cannot bulk import client lists.",
+        )
     duplicate_strategy = "skip"
     req_branch_id = None
     if isinstance(payload, list):
@@ -2989,6 +3404,17 @@ def get_customer_by_id(
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
     assert_record_branch_access(user, salon.id, customer.branch_id, db)
+    if is_staff_user(user):
+        eff_b = resolve_user_branch_id(user, salon.id, db)
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=eff_b)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon.id, eff_b, linked_st, user
+        )
+        if not _is_customer_owned_by_staff(customer, linked_st, owned_cids, owned_phones):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only view your own clients.",
+            )
     return customer.to_dict()
 
 
@@ -3008,6 +3434,17 @@ def update_customer(
         raise HTTPException(status_code=404, detail="Customer not found")
 
     assert_record_branch_access(user, salon.id, customer.branch_id, db)
+    if is_staff_user(user):
+        eff_b = resolve_user_branch_id(user, salon.id, db)
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=eff_b)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon.id, eff_b, linked_st, user
+        )
+        if not _is_customer_owned_by_staff(customer, linked_st, owned_cids, owned_phones):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only update your own clients.",
+            )
 
     if "walletBalance" in data or "wallet_balance" in data:
         raise HTTPException(
@@ -3399,6 +3836,9 @@ def get_staff(
     effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     staff = db.query(StaffModel).filter(StaffModel.salon_id == salon.id).all()
     staff = filter_branch_scoped_records(staff, effective_branch_id)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        staff = [linked_st] if linked_st else []
     return [serialize_staff_for_role(st, user) for st in staff]
 
 
@@ -3552,6 +3992,13 @@ def toggle_clock(
     if not member:
         raise HTTPException(status_code=404, detail="Staff member not found")
     assert_record_branch_access(user, salon.id, member.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=member.branch_id)
+        if not linked_st or linked_st.id != member.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only clock in or out of your own staff profile.",
+            )
 
     next_state = not member.is_clocked_in
     member.is_clocked_in = next_state
@@ -3794,14 +4241,18 @@ def get_appointments(
             .order_by(AppointmentModel.id.desc())
             .all()
         )
-        return [a.to_dict() for a in appointments]
+    else:
+        appointments = (
+            db.query(AppointmentModel)
+            .filter(AppointmentModel.salon_id == salon.id)
+            .order_by(AppointmentModel.id.desc())
+            .all()
+        )
 
-    appointments = (
-        db.query(AppointmentModel)
-        .filter(AppointmentModel.salon_id == salon.id)
-        .order_by(AppointmentModel.id.desc())
-        .all()
-    )
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        appointments = [a for a in appointments if _is_appointment_owned_by_staff(a, linked_st)]
+
     return [a.to_dict() for a in appointments]
 
 
@@ -3928,6 +4379,16 @@ def create_appointment(
         if not cust_rec:
             raise HTTPException(status_code=404, detail="Customer not found in this salon")
         assert_record_branch_access(user, salon.id, cust_rec.branch_id, db)
+        if is_staff_user(user):
+            linked_st_chk = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+            owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                db, salon.id, effective_branch_id, linked_st_chk, user
+            )
+            if not _is_customer_owned_by_staff(cust_rec, linked_st_chk, owned_cids, owned_phones):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access restricted: you can only book appointments for your own clients.",
+                )
     date_val = data.get("date") or datetime.utcnow().strftime("%Y-%m-%d")
     raw_start = data.get("startTime") or data.get("time") or "11:00"
     duration_val = int(data.get("duration") or data.get("durationMinutes") or 45)
@@ -3943,6 +4404,27 @@ def create_appointment(
 
     staff_id_val = data.get("staffId", "")
     staff_name_val = data.get("staffName", "")
+    if is_staff_user(user):
+        linked_st_book = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        if not linked_st_book:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your staff profile is not linked to this branch.",
+            )
+        req_sid_clean = str(staff_id_val or "").strip()
+        req_sname_clean = str(staff_name_val or "").strip().lower()
+        if req_sid_clean and req_sid_clean.lower() != "any" and req_sid_clean != linked_st_book.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Salon staff can only create appointments under their own stylist profile.",
+            )
+        if req_sname_clean and req_sname_clean != "any" and req_sname_clean != (linked_st_book.name or "").strip().lower():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Salon staff can only create appointments under their own stylist profile.",
+            )
+        staff_id_val = linked_st_book.id
+        staff_name_val = linked_st_book.name
     chair_val = int(data.get("chairNumber") or 1)
 
     allow_double_booking = bool(data.get("allowDoubleBooking", False))
@@ -4089,6 +4571,13 @@ def update_appointment(
     if not apt:
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=apt.branch_id)
+        if not _is_appointment_owned_by_staff(apt, linked_st):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only modify your own appointments.",
+            )
 
     target_branch_id = apt.branch_id
     if data.get("branchId") or data.get("branch_id"):
@@ -4186,6 +4675,19 @@ def append_service_to_appointment(
     if not apt:
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=apt.branch_id)
+        if not _is_appointment_owned_by_staff(apt, linked_st):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only add services to your own appointments.",
+            )
+        req_add_sid = str(data.get("staffId") or "").strip()
+        if req_add_sid and linked_st and req_add_sid != linked_st.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Salon staff cannot assign services to another stylist.",
+            )
 
     mark_prev_done = bool(data.get("markPreviousDone", True))
     existing_services = _read_existing_visit_services(apt)
@@ -4237,6 +4739,13 @@ def update_appointment_status(
     if not apt:
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=apt.branch_id)
+        if not _is_appointment_owned_by_staff(apt, linked_st):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only update your own appointments.",
+            )
 
     was_active = normalize_appt_status(apt.status) in ("confirmed", "in_service", "scheduled")
     will_be_active = normalize_appt_status(status_val) in ("confirmed", "in_service", "scheduled")
@@ -4284,6 +4793,13 @@ def delete_appointment(
     if not apt:
         raise HTTPException(status_code=404, detail="Appointment not found")
     assert_record_branch_access(user, salon.id, apt.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=apt.branch_id)
+        if not _is_appointment_owned_by_staff(apt, linked_st):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only delete your own appointments.",
+            )
     db.delete(apt)
     db.commit()
     return {"success": True, "id": appointment_id}
@@ -4303,6 +4819,9 @@ def get_invoices(
     query = db.query(InvoiceModel).filter(InvoiceModel.salon_id == salon.id)
     invoices = query.order_by(InvoiceModel.id.desc()).all()
     invoices = filter_branch_scoped_records(invoices, effective_branch_id)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        invoices = [inv for inv in invoices if _is_invoice_owned_by_staff(inv, linked_st, user)]
     return [inv.to_dict() for inv in invoices]
 
 
@@ -4320,6 +4839,13 @@ def get_invoice_by_id(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     assert_record_branch_access(user, salon.id, invoice.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=invoice.branch_id)
+        if not _is_invoice_owned_by_staff(invoice, linked_st, user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only view your own invoices.",
+            )
     return invoice.to_dict()
 
 
@@ -4339,6 +4865,22 @@ def create_invoice(
     effective_branch_id = resolve_write_branch_id(
         user, salon_id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
+    staff_caller = assert_billing_mode_allows_caller(user, salon, effective_branch_id, db)
+    if staff_caller:
+        req_apt_id = str(data.get("appointmentId") or "").strip()
+        if req_apt_id:
+            apt_chk = db.query(AppointmentModel).filter(
+                AppointmentModel.id == req_apt_id,
+                AppointmentModel.salon_id == salon_id,
+            ).first()
+            if not apt_chk:
+                raise HTTPException(status_code=404, detail="Appointment not found")
+            assert_record_branch_access(user, salon_id, apt_chk.branch_id, db)
+            if not _is_appointment_owned_by_staff(apt_chk, staff_caller):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access restricted: you can only bill your own appointments.",
+                )
 
     idempotency_key = (
         request.headers.get("Idempotency-Key") or data.get("idempotencyKey") or ""
@@ -4466,6 +5008,32 @@ def create_invoice(
                 detail=f"Insufficient stock for '{inv_obj.name}'. Available: {available}, requested: {total_needed}."
             )
 
+    if staff_caller:
+        for norm_itm in normalized_items:
+            itm_sid = str(norm_itm.get("staffId") or "").strip()
+            itm_sname = str(norm_itm.get("staffName") or "").strip().lower()
+            if itm_sid and itm_sid != staff_caller.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Staff self-billing can only bill under your own stylist profile.",
+                )
+            if itm_sname and itm_sname != (staff_caller.name or "").strip().lower():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Staff self-billing can only bill under your own stylist profile.",
+                )
+            if isinstance(norm_itm.get("staffList"), list) and len(norm_itm["staffList"]) > 0:
+                for st_entry in norm_itm["staffList"]:
+                    if isinstance(st_entry, dict):
+                        esid = str(st_entry.get("staffId") or "").strip()
+                        if esid and esid != staff_caller.id:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="Staff self-billing cannot credit other stylists on an invoice.",
+                            )
+            norm_itm["staffId"] = staff_caller.id
+            norm_itm["staffName"] = staff_caller.name
+
     items = normalized_items
     computed_subtotal = float(computed_subtotal_dec)
 
@@ -4511,6 +5079,15 @@ def create_invoice(
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found in this salon")
         assert_record_branch_access(user, salon_id, cust.branch_id, db)
+        if staff_caller:
+            owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                db, salon_id, effective_branch_id, staff_caller, user
+            )
+            if not _is_customer_owned_by_staff(cust, staff_caller, owned_cids, owned_phones):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access restricted: you can only bill your own clients.",
+                )
 
     # Look up by phone if not found by ID
     if not cust and cust_phone:
@@ -4525,6 +5102,15 @@ def create_invoice(
             ).first()
             if cust:
                 assert_record_branch_access(user, salon_id, cust.branch_id, db)
+                if staff_caller:
+                    owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                        db, salon_id, effective_branch_id, staff_caller, user
+                    )
+                    if not _is_customer_owned_by_staff(cust, staff_caller, owned_cids, owned_phones):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Access restricted: you can only bill your own clients.",
+                        )
 
     # If new customer with valid name, auto-register in salon CRM (unless belonging to salon staff/team)
     if (
@@ -4555,6 +5141,8 @@ def create_invoice(
             total_spent=0.0,
             loyalty_points=50,
             vip_tier="Silver Member",
+            preferred_staff=staff_caller.name if staff_caller else "",
+            assigned_staff_id=staff_caller.id if staff_caller else "",
             notes="Auto-registered during checkout",
         )
         db.add(cust)
@@ -4593,8 +5181,8 @@ def create_invoice(
     grand_total = float(grand_total_dec)
 
     # Infer top-level staff_id/staff_name from items if omitted
-    top_staff_id = str(data.get("staffId") or "").strip()
-    top_staff_name = str(data.get("staffName") or "").strip()
+    top_staff_id = staff_caller.id if staff_caller else str(data.get("staffId") or "").strip()
+    top_staff_name = staff_caller.name if staff_caller else str(data.get("staffName") or "").strip()
     if not top_staff_id and items:
         first_with_staff = next((itm for itm in items if itm.get("staffId") or itm.get("staffName")), None)
         if first_with_staff:
@@ -5574,6 +6162,12 @@ def generate_upi_qr(
     if not req_qr_branch_id and invoice_obj and invoice_obj.branch_id:
         req_qr_branch_id = invoice_obj.branch_id
     eff_qr_branch_id = resolve_authorized_branch_id(user, salon.id, req_qr_branch_id or None, db)
+    qr_staff = assert_billing_mode_allows_caller(user, salon, eff_qr_branch_id, db)
+    if qr_staff and invoice_obj and not _is_invoice_owned_by_staff(invoice_obj, qr_staff, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted: you can only generate payment QR codes for your own bills.",
+        )
     _qr_branch = db.query(BranchModel).filter(
         BranchModel.id == eff_qr_branch_id,
         BranchModel.salon_id == salon.id
@@ -5654,6 +6248,12 @@ def confirm_invoice_payment(
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     assert_record_branch_access(user, salon.id, invoice.branch_id, db)
+    conf_staff = assert_billing_mode_allows_caller(user, salon, invoice.branch_id, db)
+    if conf_staff and not _is_invoice_owned_by_staff(invoice, conf_staff, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted: you can only confirm payments for your own bills.",
+        )
 
     if invoice.status == "paid":
         raise HTTPException(status_code=400, detail="Invoice has already been paid and settled. Duplicate payment confirmation blocked.")
@@ -5927,6 +6527,13 @@ def get_invoice_payments(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     assert_record_branch_access(user, salon.id, invoice.branch_id, db)
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=invoice.branch_id)
+        if not _is_invoice_owned_by_staff(invoice, linked_st, user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only view payments for your own invoices.",
+            )
 
     payments = db.query(PaymentModel).filter(
         PaymentModel.invoice_id == invoice.id,
@@ -5943,16 +6550,38 @@ def get_invoice_payments(
 # ============================================================================
 @router.get("/followups", tags=["FollowUps"])
 def get_followups(
+    branch_id: Optional[str] = Query(None),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     followups = (
         db.query(FollowUpModel)
         .filter(FollowUpModel.salon_id == salon.id)
         .order_by(FollowUpModel.id.desc())
         .all()
     )
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon.id, effective_branch_id, linked_st, user
+        )
+        custs = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+        custs = filter_branch_scoped_records(custs, effective_branch_id)
+        my_cids = {
+            c.id for c in custs
+            if _is_customer_owned_by_staff(c, linked_st, owned_cids, owned_phones)
+        }
+        followups = [flw for flw in followups if flw.customer_id and flw.customer_id in my_cids]
+    elif effective_branch_id:
+        all_custs = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+        all_cids = {c.id for c in all_custs}
+        br_cids = {c.id for c in filter_branch_scoped_records(all_custs, effective_branch_id)}
+        followups = [
+            flw for flw in followups
+            if (not flw.customer_id or flw.customer_id not in all_cids or flw.customer_id in br_cids)
+        ]
     return [flw.to_dict() for flw in followups]
 
 
@@ -5991,12 +6620,28 @@ def mark_followup_sent(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
     flw = db.query(FollowUpModel).filter(
         FollowUpModel.id == followup_id,
         FollowUpModel.salon_id == salon.id
     ).first()
     if flw:
+        if is_staff_user(user):
+            eff_b = resolve_user_branch_id(user, salon.id, db)
+            linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=eff_b)
+            cust = (
+                db.query(CustomerModel).filter(CustomerModel.id == flw.customer_id, CustomerModel.salon_id == salon.id).first()
+                if flw.customer_id
+                else None
+            )
+            owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                db, salon.id, eff_b, linked_st, user
+            )
+            if not cust or not _is_customer_owned_by_staff(cust, linked_st, owned_cids, owned_phones):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access restricted: you can only update follow-ups for your own clients.",
+                )
         flw.status = "sent"
         db.commit()
         db.refresh(flw)
@@ -6009,16 +6654,49 @@ def mark_followup_sent(
 # ============================================================================
 @router.get("/feedbacks", tags=["Feedbacks"])
 def get_feedbacks(
+    branch_id: Optional[str] = Query(None),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     feedbacks = (
         db.query(FeedbackModel)
         .filter(FeedbackModel.salon_id == salon.id)
         .order_by(FeedbackModel.id.desc())
         .all()
     )
+    if is_staff_user(user):
+        linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        all_custs = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+        br_custs = filter_branch_scoped_records(all_custs, effective_branch_id)
+        owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+            db, salon.id, effective_branch_id, linked_st, user
+        )
+        my_custs = [c for c in br_custs if _is_customer_owned_by_staff(c, linked_st, owned_cids, owned_phones)]
+        feedbacks = _filter_feedbacks_for_scope(
+            feedbacks,
+            is_staff=True,
+            linked_staff=linked_st,
+            scoped_customers=my_custs,
+            all_salon_customers=all_custs,
+            scoped_staff=[linked_st] if linked_st else [],
+        )
+    elif effective_branch_id:
+        all_custs = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+        br_custs = filter_branch_scoped_records(all_custs, effective_branch_id)
+        br_staff = filter_branch_scoped_records(
+            db.query(StaffModel).filter(StaffModel.salon_id == salon.id).all(),
+            effective_branch_id,
+        )
+        feedbacks = _filter_feedbacks_for_scope(
+            feedbacks,
+            is_staff=False,
+            linked_staff=None,
+            scoped_customers=br_custs,
+            all_salon_customers=all_custs,
+            scoped_staff=br_staff,
+        )
     return [fb.to_dict() for fb in feedbacks]
 
 
@@ -6437,6 +7115,11 @@ def get_current_register_shift(
 ):
     """Returns the current open cash register shift and real-time sales balances."""
     user, salon = context
+    if is_staff_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cash register drawer controls are restricted to Receptionist and Manager accounts.",
+        )
     effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     shift_q = db.query(CashRegisterShiftModel).filter(
         CashRegisterShiftModel.salon_id == salon.id,
@@ -6467,6 +7150,11 @@ def open_register_shift(
 ):
     """Opens a new register shift with the starting cash float."""
     user, salon = context
+    if is_staff_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cash register drawer controls are restricted to Receptionist and Manager accounts.",
+        )
     effective_branch_id = resolve_authorized_branch_id(
         user, salon.id, payload.get("branchId") or payload.get("branch_id"), db
     )
@@ -6512,6 +7200,11 @@ def close_register_shift(
 ):
     """Performs day-end cash register closing, calculates cash variance, and atomically locks shift."""
     user, salon = context
+    if is_staff_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cash register drawer controls are restricted to Receptionist and Manager accounts.",
+        )
     effective_branch_id = resolve_authorized_branch_id(
         user, salon.id, payload.get("branchId") or payload.get("branch_id"), db
     )
@@ -6675,6 +7368,8 @@ def create_razorpay_order(
 ):
     """Creates a Razorpay checkout order for salon POS or online booking (server-authoritative amount)."""
     user, salon = context
+    eff_b = resolve_write_branch_id(user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback="")
+    bill_staff = assert_billing_mode_allows_caller(user, salon, eff_b, db)
     notes = dict(data.get("notes") or {})
     invoice_id = str(data.get("invoice_id") or notes.get("invoice_id") or "").strip()
     if invoice_id:
@@ -6685,6 +7380,11 @@ def create_razorpay_order(
         if not inv:
             raise HTTPException(status_code=404, detail="Invoice not found")
         assert_record_branch_access(user, salon.id, inv.branch_id, db)
+        if bill_staff and not _is_invoice_owned_by_staff(inv, bill_staff, user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only create orders for your own bills.",
+            )
         if inv.status != "pending":
             raise HTTPException(status_code=400, detail="Order can only be created for a pending invoice.")
         amount = float(quantize_money(to_decimal(inv.grand_total, "0.00")))
@@ -6701,10 +7401,13 @@ def create_razorpay_order(
 @router.post("/payments/create-payment-link", tags=["Payments"])
 def create_razorpay_payment_link(
     data: Dict[str, Any] = Body(...),
-    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
 ):
     """Creates a Razorpay payment link sent to client phone/WhatsApp."""
-    _, salon = context
+    user, salon = context
+    eff_b = resolve_user_branch_id(user, salon.id, db)
+    assert_billing_mode_allows_caller(user, salon, eff_b, db)
     amount = float(data.get("amount", 0))
     customer_name = str(data.get("customerName", "Valued Client"))
     customer_phone = str(data.get("customerPhone", ""))
@@ -6759,6 +7462,12 @@ def verify_razorpay_payment(
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
     assert_record_branch_access(user, salon.id, inv.branch_id, db)
+    ver_staff = assert_billing_mode_allows_caller(user, salon, inv.branch_id, db)
+    if ver_staff and not _is_invoice_owned_by_staff(inv, ver_staff, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access restricted: you can only verify payments for your own bills.",
+        )
 
     if inv.status != "pending":
         raise HTTPException(status_code=400, detail=f"Invoice is already '{inv.status}' and cannot be verified again.")
@@ -7367,7 +8076,9 @@ async def send_whatsapp_bill(
     Guarantees failure tolerance: If WhatsApp is offline or fails, billing continues smoothly.
     Prevents duplicate messages via idempotency.
     """
-    _, salon = context
+    user, salon = context
+    eff_b = resolve_user_branch_id(user, salon.id, db)
+    assert_billing_mode_allows_caller(user, salon, eff_b, db)
     to_phone = str(data.get("customerPhone") or data.get("to_phone") or data.get("phone") or "")
     customer_name = str(data.get("customerName") or data.get("customer_name") or "Valued Client")
     invoice_number = str(data.get("invoiceNumber") or data.get("invoice_number") or "INV-1001")

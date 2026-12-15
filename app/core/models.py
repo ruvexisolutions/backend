@@ -42,6 +42,9 @@ class SalonModel(Base):
     timing = Column(String(128), default="10:00 AM - 09:00 PM (All Days)")
     rating = Column(Float, default=4.9)
     review_count = Column(Integer, default=418)
+    # Billing Workflow Mode: 'receptionist' (Front Desk) or 'staff_self_billing' (Stylist self-billing)
+    billing_mode = Column(String(32), default="receptionist")
+
     # Subscription & 7-Day Free Trial
     trial_started_at = Column(DateTime, default=datetime.utcnow)
     trial_ends_at = Column(DateTime, nullable=True, default=lambda: datetime.utcnow() + timedelta(days=7))
@@ -178,6 +181,11 @@ class SalonModel(Base):
             "trialEndsAt": self.trial_ends_at.isoformat() if self.trial_ends_at else None,
             "subscriptionStatus": effective_status,
             "subscriptionPlan": self.subscription_plan or "free_trial",
+            "billingMode": (
+                "staff_self_billing"
+                if str(self.billing_mode or "").strip().lower() in ("staff_self_billing", "staff", "self_billing")
+                else "receptionist"
+            ),
             "isTrialActive": is_active,
             "trialDaysLeft": days_left,
             "whatsapp": {
@@ -215,11 +223,15 @@ class UserModel(Base):
 
     def to_dict(self):
         # Normalize role for API consumers
-        normalized_role = self.role
-        if normalized_role in ("owner", "manager", "SALON_MANAGER"):
+        raw_role_upper = str(self.role or "").strip().upper()
+        if raw_role_upper in ("OWNER", "MANAGER", "ADMIN", "SALON_MANAGER"):
             normalized_role = "SALON_MANAGER"
-        elif normalized_role in ("receptionist", "SALON_RECEPTIONIST"):
+        elif raw_role_upper in ("RECEPTIONIST", "FRONT_DESK", "SALON_RECEPTIONIST"):
             normalized_role = "SALON_RECEPTIONIST"
+        elif raw_role_upper in ("STAFF", "STYLIST", "SALON_STAFF"):
+            normalized_role = "SALON_STAFF"
+        else:
+            normalized_role = raw_role_upper or "SALON_RECEPTIONIST"
 
         raw_name = (self.name or "").strip()
         display_name = raw_name
@@ -296,8 +308,16 @@ class BranchModel(Base):
     upi_id = Column(String(128), nullable=True)
     upi_payee_name = Column(String(128), nullable=True)
     upi_enabled = Column(Boolean, default=False)
+    # Optional per-branch billing mode override ('receptionist' | 'staff_self_billing')
+    billing_mode = Column(String(32), nullable=True)
 
     def to_dict(self):
+        raw_bm = str(self.billing_mode or "").strip().lower()
+        branch_billing_mode = (
+            "staff_self_billing"
+            if raw_bm in ("staff_self_billing", "staff", "self_billing")
+            else ("receptionist" if raw_bm in ("receptionist", "front_desk") else None)
+        )
         return {
             "id": self.id,
             "salonId": self.salon_id,
@@ -313,6 +333,7 @@ class BranchModel(Base):
             "upiId": self.upi_id or "",
             "upiPayeeName": self.upi_payee_name or "",
             "upiEnabled": bool(self.upi_enabled and self.upi_id),
+            "billingMode": branch_billing_mode,
         }
 
 class CustomerModel(Base):
@@ -335,6 +356,7 @@ class CustomerModel(Base):
     notes = Column(Text, default="")
     last_service = Column(String(128), default="")
     preferred_staff = Column(String(128), default="")
+    assigned_staff_id = Column(String(64), default="")
     vip_tier = Column(String(64), default="Silver Member")
     branch_id = Column(String(64), default="")
     formula_notes = Column(Text, default="")
@@ -373,6 +395,7 @@ class CustomerModel(Base):
             "notes": self.notes,
             "lastService": self.last_service,
             "preferredStaff": self.preferred_staff,
+            "assignedStaffId": self.assigned_staff_id or "",
             "vipTier": self.vip_tier,
             "branchId": self.branch_id or "",
             "formulaNotes": self.formula_notes,
