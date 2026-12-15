@@ -265,12 +265,14 @@ def compute_inventory_intelligence_data(
         else:
             slow_status = "active"
 
-        # Stock status classification
+        # Stock status classification (strictly below 30% of baseline or below configured minThreshold)
+        base_stock = int(getattr(item, "baseline_stock", 0) or 0)
+        is_below_30_pct = base_stock > 0 and (curr_stock * 100) < (base_stock * 30)
         overstock_cut = max(min_thr * OVERSTOCK_THRESHOLD_MULTIPLIER, OVERSTOCK_MIN_UNITS_FALLBACK)
         if curr_stock <= 0:
             stock_status = "out_of_stock"
             out_of_stock_count += 1
-        elif curr_stock < min_thr:
+        elif curr_stock < min_thr or is_below_30_pct:
             stock_status = "below_min"
             below_min_count += 1
         elif curr_stock == min_thr:

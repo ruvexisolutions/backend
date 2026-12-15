@@ -499,6 +499,9 @@ def _settle_pending_invoice_side_effects(
         if updated_inv == 0:
             raise HTTPException(status_code=400, detail=f"Insufficient stock for '{inv_item.name}'.")
         db.refresh(inv_item)
+        if not inv_item.baseline_stock or int(inv_item.baseline_stock or 0) <= 0:
+            inv_item.baseline_stock = prev_stock
+            db.flush()
         db.add(InventoryLedgerModel(
             salon_id=salon_id,
             item_id=inv_item.id,
@@ -523,6 +526,9 @@ def _settle_pending_invoice_side_effects(
         if updated_inv == 0:
             raise HTTPException(status_code=400, detail=f"Insufficient consumable stock for '{srv.name}'.")
         db.refresh(stock_item)
+        if not stock_item.baseline_stock or int(stock_item.baseline_stock or 0) <= 0:
+            stock_item.baseline_stock = prev_stock
+            db.flush()
         db.add(InventoryLedgerModel(
             salon_id=salon_id,
             item_id=stock_item.id,
@@ -3629,14 +3635,19 @@ def create_inventory(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"SKU '{sku_val}' already exists in your inventory ({existing_sku.name})."
         )
+    curr_stock = int(data.get("currentStock") if data.get("currentStock") is not None else 10)
+    raw_baseline = data.get("baselineStock") or data.get("initialStock")
+    baseline_val = max(int(raw_baseline or 0), curr_stock)
+    default_min_thr = max(1, (baseline_val * 25) // 100) if baseline_val > 0 else 1
     item = InventoryModel(
         id=f"inv_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         name=data.get("name", "Product"),
         category=data.get("category", "Hair Care"),
         sku=sku_val,
-        current_stock=int(data.get("currentStock") or 10),
-        min_threshold=int(data.get("minThreshold") or 5),
+        current_stock=curr_stock,
+        baseline_stock=baseline_val,
+        min_threshold=int(data.get("minThreshold")) if data.get("minThreshold") is not None else default_min_thr,
         cost_price=float(data.get("costPrice") or 0.0),
         selling_price=float(data.get("sellingPrice") or data.get("retailPrice") or 0.0),
         retail_price=float(data.get("retailPrice") or data.get("sellingPrice") or 0.0),
@@ -3669,7 +3680,16 @@ def update_inventory(
 
     for k, v in data.items():
         if k == "name": item.name = v
-        elif k == "currentStock": item.current_stock = int(v)
+        elif k == "currentStock":
+            new_curr = max(0, int(v))
+            prev_curr = int(item.current_stock or 0)
+            if not item.baseline_stock or int(item.baseline_stock or 0) <= 0:
+                item.baseline_stock = max(prev_curr, new_curr)
+            elif new_curr > int(item.baseline_stock or 0):
+                item.baseline_stock = new_curr
+            item.current_stock = new_curr
+        elif k in ("baselineStock", "initialStock") and v is not None:
+            item.baseline_stock = max(0, int(v))
         elif k == "minThreshold": item.min_threshold = int(v)
         elif k == "costPrice": item.cost_price = float(v)
         elif k == "sellingPrice": item.selling_price = float(v)
@@ -3701,9 +3721,13 @@ def adjust_stock(
         raise HTTPException(status_code=404, detail="Item not found")
 
     prev_stock = int(item.current_stock or 0)
+    if not item.baseline_stock or int(item.baseline_stock or 0) <= 0:
+        min_thr_fallback = int(item.min_threshold or 0)
+        item.baseline_stock = max(prev_stock, min_thr_fallback * 4 if min_thr_fallback > 0 and prev_stock <= min_thr_fallback else prev_stock)
     item.current_stock = max(0, prev_stock + change)
     if change > 0:
         item.last_restocked = datetime.utcnow().strftime("%Y-%m-%d")
+        item.baseline_stock = max(int(item.baseline_stock or 0), int(item.current_stock or 0))
 
     ledger = InventoryLedgerModel(
         salon_id=salon.id,
@@ -4852,6 +4876,9 @@ def create_invoice(
             if updated_inv == 0:
                 raise HTTPException(status_code=400, detail=f"Insufficient stock for '{inv_item.name}'.")
             db.refresh(inv_item)
+            if not inv_item.baseline_stock or int(inv_item.baseline_stock or 0) <= 0:
+                inv_item.baseline_stock = prev_stock
+                db.flush()
             db.add(InventoryLedgerModel(
                 salon_id=salon_id,
                 item_id=inv_item.id,
@@ -4876,6 +4903,9 @@ def create_invoice(
             if updated_inv == 0:
                 raise HTTPException(status_code=400, detail=f"Insufficient consumable stock for '{srv.name}'.")
             db.refresh(stock_item)
+            if not stock_item.baseline_stock or int(stock_item.baseline_stock or 0) <= 0:
+                stock_item.baseline_stock = prev_stock
+                db.flush()
             db.add(InventoryLedgerModel(
                 salon_id=salon_id,
                 item_id=stock_item.id,

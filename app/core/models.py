@@ -508,6 +508,7 @@ class InventoryModel(Base):
     category = Column(String(64), default="Hair Care")
     sku = Column(String(64), index=True)
     current_stock = Column(Integer, default=10)
+    baseline_stock = Column(Integer, nullable=True)
     min_threshold = Column(Integer, default=5)
     cost_price = Column(Float, default=0.0)
     selling_price = Column(Float, default=0.0)
@@ -518,7 +519,33 @@ class InventoryModel(Base):
     supplier = Column(String(128), default="Official Distributor")
     last_restocked = Column(String(64), default="")
 
+    def stock_percentage(self) -> int:
+        curr = max(0, int(self.current_stock or 0))
+        base = int(self.baseline_stock or 0)
+        if base > 0:
+            return max(0, min(100, round((curr * 100) / base)))
+        min_thr = int(self.min_threshold or 0)
+        if curr <= 0:
+            return 0
+        if min_thr > 0 and curr <= min_thr:
+            return min(29, max(1, round((curr * 100) / max(1, min_thr * 4))))
+        return 100
+
+    def is_running_out_of_stock(self) -> bool:
+        curr = int(self.current_stock or 0)
+        if curr <= 0:
+            return True
+        base = int(self.baseline_stock or 0)
+        if base > 0:
+            return (curr * 100) < (base * 30)
+        min_thr = int(self.min_threshold or 0)
+        return curr <= min_thr
+
     def to_dict(self):
+        curr = int(self.current_stock or 0)
+        pct = self.stock_percentage()
+        is_low = self.is_running_out_of_stock()
+        unit_label = self.unit or "unit"
         return {
             "id": self.id,
             "salonId": self.salon_id,
@@ -526,6 +553,14 @@ class InventoryModel(Base):
             "category": self.category,
             "sku": self.sku,
             "currentStock": self.current_stock,
+            "baselineStock": self.baseline_stock if self.baseline_stock is not None else curr,
+            "stockPercentage": pct,
+            "isLowStock": is_low,
+            "lowStockMessage": (
+                f"{self.name} is running out of stock ({pct}% left — {curr} {unit_label} remaining)"
+                if is_low
+                else None
+            ),
             "minThreshold": self.min_threshold,
             "costPrice": self.cost_price,
             "sellingPrice": self.selling_price,

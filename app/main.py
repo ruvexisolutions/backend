@@ -331,7 +331,15 @@ def ensure_schema_compatibility():
                         else:
                             conn.execute(text(f"ALTER TABLE customers ADD COLUMN {col_name} {col_type}"))
 
-        # Inventory per-salon SKU uniqueness migration
+        # Inventory baseline_stock column & per-salon SKU uniqueness migration
+        if "inventory" in tables:
+            inv_cols = [c["name"] for c in inspector.get_columns("inventory")]
+            if "baseline_stock" not in inv_cols:
+                with engine.begin() as conn:
+                    if is_postgres:
+                        conn.execute(text("ALTER TABLE inventory ADD COLUMN IF NOT EXISTS baseline_stock INTEGER"))
+                    else:
+                        conn.execute(text("ALTER TABLE inventory ADD COLUMN baseline_stock INTEGER"))
         if is_postgres and "inventory" in tables:
             try:
                 with engine.begin() as conn:
