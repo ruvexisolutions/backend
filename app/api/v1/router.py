@@ -4103,7 +4103,8 @@ def create_invoice(
         if not isinstance(itm, dict):
             raise HTTPException(status_code=400, detail="Invalid line item format.")
         try:
-            qty = int(itm.get("quantity") if itm.get("quantity") is not None else 1)
+            raw_qty = itm.get("quantity") if itm.get("quantity") is not None else itm.get("qty")
+            qty = int(raw_qty if raw_qty is not None else 1)
         except (ValueError, TypeError):
             raise HTTPException(status_code=400, detail="Invalid item quantity.")
         if qty <= 0:
@@ -4143,9 +4144,9 @@ def create_invoice(
                     ServiceModel.id == item_id,
                     ServiceModel.salon_id == salon_id,
                 ).first()
-            if not srv and not item_id and item_name:
+            if not srv and item_name:
                 srv = db.query(ServiceModel).filter(
-                    ServiceModel.name == item_name,
+                    func.lower(func.trim(ServiceModel.name)) == item_name.lower(),
                     ServiceModel.salon_id == salon_id,
                 ).first()
             if not srv:

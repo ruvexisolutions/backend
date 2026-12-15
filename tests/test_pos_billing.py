@@ -1,6 +1,7 @@
 import pytest
 
-from app.core.models import ServiceModel
+from app.core.models import BranchModel, CustomerModel, ServiceModel, StaffModel, UserModel
+from app.core.security import create_access_token, hash_password
 
 
 def test_pos_invoice_server_recalculation_and_inventory(client, seed_test_data, db_session):
@@ -78,3 +79,93 @@ def test_pos_invoice_server_recalculation_and_inventory(client, seed_test_data, 
     assert updated_cust["totalVisits"] == 1
     assert updated_cust["totalSpend"] == 6300.0
     assert updated_cust["loyaltyPoints"] == 50 + int(6300 * 0.05)
+
+
+def test_receptionist_invoice_visible_to_owner_across_views(client, seed_test_data, db_session):
+    salon_a = seed_test_data["salon_a"]
+    branch_2 = BranchModel(
+        id="brn_pos_rec_2",
+        salon_id=salon_a.id,
+        name="Indiranagar Studio",
+    )
+    rec_user = UserModel(
+        id="usr_rec_pos_2",
+        salon_id=salon_a.id,
+        branch_id=branch_2.id,
+        name="Priya Desk",
+        email="priya.desk@lumiere.com",
+        role="SALON_RECEPTIONIST",
+        password_hash=hash_password("Pass123!"),
+    )
+    cust_2 = CustomerModel(
+        id="cst_pos_rec_2",
+        salon_id=salon_a.id,
+        branch_id=branch_2.id,
+        name="Ananya Client",
+        phone="+919822233344",
+    )
+    srv_2 = ServiceModel(
+        id="srv_pos_rec_2",
+        salon_id=salon_a.id,
+        name="Royal Blowout",
+        category="Hair",
+        price=1250.0,
+        duration_minutes=45,
+        is_active=True,
+    )
+    stf_2 = StaffModel(
+        id="stf_pos_rec_2",
+        salon_id=salon_a.id,
+        branch_id=branch_2.id,
+        name="Aarav Stylist",
+        email="aarav.stylist@lumiere.com",
+        role="Stylist",
+        commission_rate=10.0,
+    )
+    db_session.add_all([branch_2, rec_user, cust_2, srv_2, stf_2])
+    db_session.commit()
+
+    tok_rec = create_access_token({
+        "sub": rec_user.id,
+        "email": rec_user.email,
+        "role": rec_user.role,
+        "salon_id": salon_a.id,
+        "tv": 1,
+    })
+    hdr_rec = {"Authorization": f"Bearer {tok_rec}"}
+    hdr_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+
+    # Receptionist submits checkout with fallback appointment/front-desk item id & qty alias
+    inv_res = client.post(
+        "/api/v1/invoices",
+        headers=hdr_rec,
+        json={
+            "customerId": cust_2.id,
+            "customerName": cust_2.name,
+            "customerPhone": cust_2.phone,
+            "items": [
+                {"id": "item_1", "name": "royal blowout", "type": "service", "price": 99.0, "qty": 2, "staffName": "Aarav Stylist"}
+            ],
+            "paymentMethod": "CASH",
+            "amountReceived": 2500.0,
+        },
+    )
+    assert inv_res.status_code == 200
+    created_inv = inv_res.json()
+    assert created_inv["branchId"] == branch_2.id
+    assert created_inv["grandTotal"] == 2500.0
+    assert created_inv["status"] == "paid"
+
+    # Owner immediately sees invoice in consolidated and branch-filtered invoices, bootstrap, and reports
+    mgr_invs = client.get("/api/v1/invoices", headers=hdr_mgr).json()
+    assert any(i["id"] == created_inv["id"] for i in mgr_invs)
+
+    mgr_branch_invs = client.get(f"/api/v1/invoices?branch_id={branch_2.id}", headers=hdr_mgr).json()
+    assert any(i["id"] == created_inv["id"] for i in mgr_branch_invs)
+
+    mgr_boot = client.get("/api/v1/bootstrap", headers=hdr_mgr).json()
+    assert any(i["id"] == created_inv["id"] for i in mgr_boot["invoices"])
+
+    mgr_summary = client.get(f"/api/v1/reports/summary?range=today&branch_id={branch_2.id}", headers=hdr_mgr).json()
+    assert mgr_summary["metrics"]["invoicesCount"] >= 1
+    assert mgr_summary["metrics"]["grossRevenue"] >= 2500.0
