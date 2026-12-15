@@ -340,16 +340,19 @@ def create_confirmed_appointment(
         phone=customer_phone,
         allow_create=settings.auto_create_customer,
     )
-    conv.customer_id = customer.id
-    conv.customer_name = customer.name
+    resolved_customer_id = customer.id if customer else "cst_walkin"
+    resolved_customer_name = customer.name if customer else (customer_name or "Salon Guest")
+    resolved_customer_phone = customer.phone if customer else customer_phone
+    conv.customer_id = customer.id if customer else None
+    conv.customer_name = resolved_customer_name
 
     appt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         branch_id=target_branch_id,
-        customer_id=customer.id,
-        customer_name=customer.name,
-        customer_phone=customer.phone,
+        customer_id=resolved_customer_id,
+        customer_name=resolved_customer_name,
+        customer_phone=resolved_customer_phone,
         staff_id=matched["staffId"],
         staff_name=matched["staffName"],
         service_id=service.id,
@@ -389,7 +392,7 @@ def create_confirmed_appointment(
             action_type="create_appointment",
             idempotency_key=idempotency_key,
             actor_type="customer",
-            actor_id=customer.id,
+            actor_id=resolved_customer_id,
             target_appointment_id=appt.id,
             status="succeeded",
             details_json=json.dumps(result),

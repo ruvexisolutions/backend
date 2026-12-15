@@ -76,10 +76,12 @@ def build_deterministic_audience(
     today = now.date()
     effective_branch = authorized_branch_id or spec.branch_id
 
+    from app.core.customer_filters import filter_out_staff_customers
+
     cust_q = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id)
     if effective_branch:
         cust_q = cust_q.filter(CustomerModel.branch_id == effective_branch)
-    customers = cust_q.all()
+    customers = filter_out_staff_customers(db, salon.id, cust_q.all())
 
     inv_q = db.query(InvoiceModel).filter(InvoiceModel.salon_id == salon.id)
     if effective_branch:

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from app.core.customer_filters import filter_out_staff_customers
 from app.core.models import (
     AppointmentModel,
     CustomerModel,
@@ -327,6 +328,7 @@ def compute_customer_intelligence_data(
         return (c.branch_id or "") == effective_branch_id
 
     customers = [c for c in customer_q if _cust_branch_match(c)]
+    customers = filter_out_staff_customers(db, salon_id, customers)
 
     # --- Group invoices by customer_id ---
     invoices_by_customer: Dict[str, List[InvoiceModel]] = defaultdict(list)

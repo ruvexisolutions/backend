@@ -59,6 +59,12 @@ from app.core.security import (
     encrypt_secret,
     decrypt_secret,
 )
+from app.core.customer_filters import (
+    collect_team_identities,
+    filter_out_staff_customers,
+    is_team_member_contact,
+    matches_team_identity,
+)
 from app.services.razorpay_service import razorpay_service
 from app.services.whatsapp_service import whatsapp_service
 
@@ -957,6 +963,7 @@ def get_bootstrap_data(
 
     customers_q = db.query(CustomerModel).filter(CustomerModel.salon_id == salon_id).all()
     filtered_customers = filter_branch_scoped_records(customers_q, auth_branch_id)
+    filtered_customers = filter_out_staff_customers(db, salon_id, filtered_customers)
     customers = [c.to_dict() for c in filtered_customers]
     services_query = db.query(ServiceModel).filter(ServiceModel.salon_id == salon_id).all()
     services = [s.to_dict(branch_id=auth_branch_id) for s in services_query]
@@ -2729,6 +2736,7 @@ def get_customers(
         .all()
     )
     customers = filter_branch_scoped_records(customers, effective_branch_id)
+    customers = filter_out_staff_customers(db, salon.id, customers)
     return [c.to_dict() for c in customers]
 
 
@@ -2744,6 +2752,20 @@ def create_customer(
     )
     phone_input = str(data.get("phone", "")).strip()
     digits = "".join(filter(str.isdigit, phone_input))
+    email_input = str(data.get("email") or "").strip()
+
+    if is_team_member_contact(
+        db,
+        salon.id,
+        name=data.get("name"),
+        phone=phone_input,
+        email=email_input,
+        match_full_name_without_conflict=False,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This contact belongs to a salon staff member or team user and cannot be added to Customers.",
+        )
 
     # Duplicate detection by phone number in this salon
     if digits and len(digits) >= 10:
@@ -2814,6 +2836,7 @@ def export_customers(
     effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
     customers = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
     customers = filter_branch_scoped_records(customers, effective_branch_id)
+    customers = filter_out_staff_customers(db, salon.id, customers)
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -2857,6 +2880,7 @@ def import_customers(
     imported_count = 0
     updated_count = 0
     skipped_count = 0
+    team_identities = collect_team_identities(db, salon.id)
 
     for itm in clients_list:
         raw_phone = str(itm.get("phone", "")).strip()
@@ -2869,6 +2893,16 @@ def import_customers(
         name = str(itm.get("name") or "Valued Client").strip()
         if name.islower():
             name = name.title()
+
+        if matches_team_identity(
+            name=name,
+            phone=raw_phone,
+            email=itm.get("email"),
+            notes=itm.get("notes"),
+            team=team_identities,
+        ):
+            skipped_count += 1
+            continue
 
         existing = db.query(CustomerModel).filter(
             CustomerModel.salon_id == salon.id,
@@ -4252,8 +4286,19 @@ def create_invoice(
             if cust:
                 assert_record_branch_access(user, salon_id, cust.branch_id, db)
 
-    # If new customer with valid name, auto-register in salon CRM
-    if not cust and cust_name and cust_name.lower() not in ["walk-in guest", "walk-in customer", "walkin", "guest", "anonymous", "walk-in"]:
+    # If new customer with valid name, auto-register in salon CRM (unless belonging to salon staff/team)
+    if (
+        not cust
+        and cust_name
+        and cust_name.lower() not in ["walk-in guest", "walk-in customer", "walkin", "guest", "anonymous", "walk-in"]
+        and not is_team_member_contact(
+            db,
+            salon_id,
+            name=cust_name,
+            phone=cust_phone,
+            notes="Auto-registered during checkout",
+        )
+    ):
         new_cust_id = f"cst_{uuid.uuid4().hex[:12]}"
         cust = CustomerModel(
             id=new_cust_id,
@@ -5780,7 +5825,11 @@ def get_reports_summary(
     all_expenses = db.query(ExpenseModel).filter(ExpenseModel.salon_id == salon.id).all()
     staff_members = db.query(StaffModel).filter(StaffModel.salon_id == salon.id).all()
     appointments = db.query(AppointmentModel).filter(AppointmentModel.salon_id == salon.id).all()
-    customers = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+    customers = filter_out_staff_customers(
+        db,
+        salon.id,
+        db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all(),
+    )
     feedbacks = db.query(FeedbackModel).filter(FeedbackModel.salon_id == salon.id).all()
 
     all_customers = customers
@@ -7850,12 +7899,24 @@ def create_public_booking(
         branch_id=public_branch_id,
     )
 
-    # Upsert customer within this salon
+    # Upsert customer within this salon (skip CRM creation when contact belongs to salon staff/team)
     customer = db.query(CustomerModel).filter(
         CustomerModel.salon_id == salon.id,
         CustomerModel.phone.ilike(f"%{digits[-10:]}%")
     ).first()
-    if not customer:
+    if customer:
+        if public_branch_id and not (customer.branch_id or "").strip():
+            customer.branch_id = public_branch_id
+        stored_customer_id = customer.id
+    elif is_team_member_contact(
+        db,
+        salon.id,
+        name=customer_name,
+        phone=customer_phone,
+        email=data.get("customerEmail"),
+    ):
+        stored_customer_id = "cst_walkin"
+    else:
         customer = CustomerModel(
             id=f"cst_{uuid.uuid4().hex[:12]}",
             salon_id=salon.id,
@@ -7871,14 +7932,13 @@ def create_public_booking(
         )
         db.add(customer)
         db.flush()
-    elif public_branch_id and not (customer.branch_id or "").strip():
-        customer.branch_id = public_branch_id
+        stored_customer_id = customer.id
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         branch_id=stored_branch_id,
-        customer_id=customer.id,
+        customer_id=stored_customer_id,
         customer_name=customer_name,
         customer_phone=customer_phone,
         staff_id=staff_id_val,
@@ -7978,7 +8038,23 @@ def submit_public_consultation(
                 cust = c
                 break
 
-    if not cust:
+    if cust:
+        if public_branch_id and not (cust.branch_id or "").strip():
+            cust.branch_id = public_branch_id
+        existing_notes = (cust.notes or "").strip()
+        cust.notes = f"{consultation_summary}\n---\n{existing_notes}" if existing_notes else consultation_summary
+        if email and not cust.email:
+            cust.email = email
+        stored_consult_customer_id = cust.id
+    elif is_team_member_contact(
+        db,
+        salon.id,
+        name=client_name,
+        phone=contact,
+        email=email,
+    ):
+        stored_consult_customer_id = "cst_walkin"
+    else:
         cust = CustomerModel(
             id=f"cst_{uuid.uuid4().hex[:12]}",
             salon_id=salon.id,
@@ -7990,13 +8066,7 @@ def submit_public_consultation(
         )
         db.add(cust)
         db.flush()
-    else:
-        if public_branch_id and not (cust.branch_id or "").strip():
-            cust.branch_id = public_branch_id
-        existing_notes = (cust.notes or "").strip()
-        cust.notes = f"{consultation_summary}\n---\n{existing_notes}" if existing_notes else consultation_summary
-        if email and not cust.email:
-            cust.email = email
+        stored_consult_customer_id = cust.id
 
     staff_id_val, stylist_name = _check_and_assign_appointment_slot(
         db,
@@ -8014,7 +8084,7 @@ def submit_public_consultation(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         branch_id=stored_branch_id,
-        customer_id=cust.id,
+        customer_id=stored_consult_customer_id,
         customer_name=client_name,
         customer_phone=contact,
         service_id="",

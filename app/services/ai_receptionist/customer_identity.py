@@ -165,7 +165,9 @@ def get_or_create_customer_for_booking(
     name: str,
     phone: str,
     allow_create: bool = True,
-) -> CustomerModel:
+) -> Optional[CustomerModel]:
+    from app.core.customer_filters import is_team_member_contact
+
     canonical = normalize_phone_e164(phone, salon=salon)
     if not canonical:
         raise HTTPException(
@@ -180,9 +182,21 @@ def get_or_create_customer_for_booking(
             detail="Multiple customer profiles match this phone number. Connecting you with salon staff.",
         )
     if existing:
+        if is_team_member_contact(
+            db,
+            salon.id,
+            name=existing.name or name,
+            phone=existing.phone or canonical,
+            email=existing.email,
+            notes=existing.notes,
+        ):
+            return None
         if name and not existing.name:
             existing.name = name.strip()[:120]
         return existing
+
+    if is_team_member_contact(db, salon.id, name=name, phone=canonical):
+        return None
 
     if not allow_create:
         raise HTTPException(

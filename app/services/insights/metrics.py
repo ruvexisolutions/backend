@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.customer_filters import filter_out_staff_customers
 from app.core.models import (
     AppointmentModel,
     BranchModel,
@@ -110,7 +111,11 @@ def compute_business_insights_data(
     all_payments = db.query(PaymentModel).filter(PaymentModel.salon_id == salon.id).all()
     all_refunds = db.query(RefundModel).filter(RefundModel.salon_id == salon.id).all()
     all_appts = db.query(AppointmentModel).filter(AppointmentModel.salon_id == salon.id).all()
-    all_customers = db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all()
+    all_customers = filter_out_staff_customers(
+        db,
+        salon.id,
+        db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all(),
+    )
     all_branches = db.query(BranchModel).filter(BranchModel.salon_id == salon.id).all()
 
     if effective_branch_id:
