@@ -83,7 +83,7 @@ class EmbeddedSignupService:
             return [
                 {
                     "id": "100000000000001",
-                    "display_phone_number": "+91 98450 11223",
+                    "display_phone_number": "+91 00000 00000",
                     "verified_name": "Ruvexi Sandbox Salon",
                     "quality_rating": "GREEN",
                 }

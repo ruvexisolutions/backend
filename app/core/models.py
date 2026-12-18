@@ -351,6 +351,9 @@ class CustomerModel(Base):
     total_spend = Column(Float, default=0.0)
     total_spent = Column(Float, default=0.0)
     loyalty_points = Column(Integer, default=50)
+    loyalty_card_number = Column(String(32), unique=True, index=True, nullable=True)
+    loyalty_stamps = Column(Integer, default=0)
+    loyalty_lifetime_points = Column(Integer, default=0)
     last_visit_date = Column(String(64), default="")
     tags_json = Column(Text, default="[]")
     notes = Column(Text, default="")
@@ -358,6 +361,8 @@ class CustomerModel(Base):
     preferred_staff = Column(String(128), default="")
     assigned_staff_id = Column(String(64), default="")
     vip_tier = Column(String(64), default="Silver Member")
+    membership_plan_id = Column(String(64), default="")
+    membership_expires_at = Column(DateTime, nullable=True)
     branch_id = Column(String(64), default="")
     formula_notes = Column(Text, default="")
     patch_test_status = Column(String(64), default="Verified Safe")
@@ -389,6 +394,9 @@ class CustomerModel(Base):
             "totalSpend": self.total_spend,
             "totalSpent": self.total_spent or self.total_spend,
             "loyaltyPoints": self.loyalty_points,
+            "loyaltyCardNumber": self.loyalty_card_number or "",
+            "loyaltyStamps": self.loyalty_stamps or 0,
+            "loyaltyLifetimePoints": self.loyalty_lifetime_points or 0,
             "walletBalance": self.wallet_balance or 0.0,
             "lastVisitDate": self.last_visit_date,
             "tags": tags,
@@ -397,6 +405,8 @@ class CustomerModel(Base):
             "preferredStaff": self.preferred_staff,
             "assignedStaffId": self.assigned_staff_id or "",
             "vipTier": self.vip_tier,
+            "membershipPlanId": self.membership_plan_id or "",
+            "membershipExpiresAt": self.membership_expires_at.isoformat() if self.membership_expires_at else None,
             "branchId": self.branch_id or "",
             "formulaNotes": self.formula_notes,
             "patchTestStatus": self.patch_test_status,
@@ -477,6 +487,10 @@ class StaffModel(Base):
     email = Column(String(128), default="")
     role = Column(String(64), default="Senior Stylist")
     commission_rate = Column(Float, default=15.0)
+    base_salary = Column(Float, default=0.0)
+    salary_type = Column(String(32), default="commission_only")
+    pay_cycle = Column(String(32), default="monthly")
+    payout_upi = Column(String(128), default="")
     is_clocked_in = Column(Boolean, default=True)
     clocked_in_at = Column(String(64), default="")
     today_earnings = Column(Float, default=0.0)
@@ -505,6 +519,10 @@ class StaffModel(Base):
             "email": self.email,
             "role": self.role,
             "commissionRate": self.commission_rate,
+            "baseSalary": self.base_salary or 0.0,
+            "salaryType": self.salary_type or "commission_only",
+            "payCycle": self.pay_cycle or "monthly",
+            "payoutUpi": self.payout_upi or "",
             "isClockedIn": self.is_clocked_in,
             "clockedInAt": self.clocked_in_at,
             "todayEarnings": self.today_earnings,
@@ -708,6 +726,13 @@ class InvoiceModel(Base):
     points_earned = Column(Integer, nullable=True)
     points_reversed = Column(Integer, default=0)
     tip_amount = Column(Float, default=0.0)
+    membership_discount_percent = Column(Float, default=0.0)
+    membership_discount_amount = Column(Float, default=0.0)
+    membership_tier_snapshot = Column(String(64), default="")
+    edited_at = Column(DateTime, nullable=True)
+    edited_by_user_id = Column(String(64), nullable=True)
+    edited_by_name = Column(String(128), nullable=True)
+    edit_history_json = Column(Text, default="[]")
     notes = Column(Text, default="")
     idempotency_key = Column(String(128), nullable=True, index=True)
     date = Column(String(64), default="")
@@ -724,6 +749,10 @@ class InvoiceModel(Base):
             breakdown = json.loads(self.payment_breakdown_json) if self.payment_breakdown_json else {}
         except Exception:
             breakdown = {}
+        try:
+            edit_history = json.loads(self.edit_history_json) if self.edit_history_json else []
+        except Exception:
+            edit_history = []
         return {
             "id": self.id,
             "invoiceNumber": self.invoice_number,
@@ -765,6 +794,13 @@ class InvoiceModel(Base):
             "pointsEarned": self.points_earned if self.points_earned is not None else 0,
             "pointsReversed": self.points_reversed or 0,
             "tipAmount": self.tip_amount or 0.0,
+            "membershipDiscountPercent": self.membership_discount_percent or 0.0,
+            "membershipDiscountAmount": self.membership_discount_amount or 0.0,
+            "membershipTierSnapshot": self.membership_tier_snapshot or "",
+            "editedAt": self.edited_at.isoformat() if self.edited_at else None,
+            "editedByUserId": self.edited_by_user_id,
+            "editedByName": self.edited_by_name,
+            "editHistory": edit_history,
             "notes": self.notes,
             "date": self.date,
             "createdAt": self.created_at,
@@ -1775,6 +1811,278 @@ class MarketingCampaignEventModel(Base):
     event_type = Column(String(64), nullable=False)
     details_json = Column(Text, nullable=False, default="{}")
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class MembershipPlanModel(Base):
+    """Configurable salon membership / VIP subscription plans."""
+    __tablename__ = "membership_plans"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"mpn_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    name = Column(String(128), nullable=False)
+    tier_code = Column(String(64), nullable=False, default="Gold Member")
+    description = Column(Text, default="")
+    price = Column(Float, nullable=False, default=0.0)
+    duration_days = Column(Integer, nullable=False, default=365)
+    discount_percent = Column(Float, nullable=False, default=10.0)
+    points_multiplier = Column(Float, nullable=False, default=1.0)
+    perks_json = Column(Text, default="[]")
+    all_branches = Column(Boolean, nullable=False, default=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        try:
+            perks = json.loads(self.perks_json) if self.perks_json else []
+        except Exception:
+            perks = []
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "name": self.name,
+            "tierCode": self.tier_code,
+            "description": self.description or "",
+            "price": float(self.price or 0.0),
+            "durationDays": int(self.duration_days or 365),
+            "discountPercent": float(self.discount_percent or 0.0),
+            "pointsMultiplier": float(self.points_multiplier or 1.0),
+            "perks": perks if isinstance(perks, list) else [],
+            "allBranches": bool(self.all_branches),
+            "isActive": bool(self.is_active),
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class CustomerMembershipModel(Base):
+    """Tracks individual customer membership enrollments, validity, and billing linkage."""
+    __tablename__ = "customer_memberships"
+    __table_args__ = (
+        Index("ix_cmem_salon_cust", "salon_id", "customer_id"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"cmem_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    plan_id = Column(String(64), ForeignKey("membership_plans.id", ondelete="SET NULL"), nullable=True)
+    plan_name = Column(String(128), nullable=False)
+    tier_code = Column(String(64), nullable=False, default="Gold Member")
+    discount_percent = Column(Float, nullable=False, default=10.0)
+    points_multiplier = Column(Float, nullable=False, default=1.0)
+    status = Column(String(32), nullable=False, default="active")
+    starts_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=True)
+    amount_paid = Column(Float, nullable=False, default=0.0)
+    payment_method = Column(String(32), default="UPI")
+    invoice_id = Column(String(64), nullable=True)
+    notes = Column(Text, default="")
+    created_by_user_id = Column(String(64), nullable=True)
+    created_by_name = Column(String(128), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "customerId": self.customer_id,
+            "planId": self.plan_id,
+            "planName": self.plan_name,
+            "tierCode": self.tier_code,
+            "discountPercent": float(self.discount_percent or 0.0),
+            "pointsMultiplier": float(self.points_multiplier or 1.0),
+            "status": self.status,
+            "startsAt": self.starts_at.isoformat() if self.starts_at else None,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "amountPaid": float(self.amount_paid or 0.0),
+            "paymentMethod": self.payment_method or "UPI",
+            "invoiceId": self.invoice_id,
+            "notes": self.notes or "",
+            "createdByName": self.created_by_name,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class LoyaltyConfigModel(Base):
+    """Per-salon Loyalty Card program rules & branding configuration."""
+    __tablename__ = "loyalty_configs"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"lcfg_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    is_enabled = Column(Boolean, nullable=False, default=True)
+    card_title = Column(String(128), nullable=False, default="Privilege Loyalty Card")
+    earn_rate_percent = Column(Float, nullable=False, default=5.0)
+    point_value_inr = Column(Float, nullable=False, default=1.0)
+    min_redeem_points = Column(Integer, nullable=False, default=100)
+    max_redeem_percent = Column(Float, nullable=False, default=50.0)
+    stamp_target = Column(Integer, nullable=False, default=10)
+    stamp_reward_title = Column(String(160), nullable=False, default="Complimentary Signature Service")
+    welcome_bonus_points = Column(Integer, nullable=False, default=50)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "isEnabled": bool(self.is_enabled),
+            "cardTitle": self.card_title or "Privilege Loyalty Card",
+            "earnRatePercent": float(self.earn_rate_percent if self.earn_rate_percent is not None else 5.0),
+            "pointValueInr": float(self.point_value_inr if self.point_value_inr is not None else 1.0),
+            "minRedeemPoints": int(self.min_redeem_points if self.min_redeem_points is not None else 100),
+            "maxRedeemPercent": float(self.max_redeem_percent if self.max_redeem_percent is not None else 50.0),
+            "stampTarget": int(self.stamp_target or 10),
+            "stampRewardTitle": self.stamp_reward_title or "Complimentary Signature Service",
+            "welcomeBonusPoints": int(self.welcome_bonus_points if self.welcome_bonus_points is not None else 50),
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class LoyaltyTransactionModel(Base):
+    """Immutable audit ledger of loyalty point and visit stamp movements."""
+    __tablename__ = "loyalty_transactions"
+    __table_args__ = (
+        Index("ix_ltx_salon_cust_created", "salon_id", "customer_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"ltx_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    customer_id = Column(String(64), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    invoice_id = Column(String(64), nullable=True, index=True)
+    txn_type = Column(String(32), nullable=False)
+    points_delta = Column(Integer, nullable=False, default=0)
+    stamps_delta = Column(Integer, nullable=False, default=0)
+    balance_after = Column(Integer, nullable=False, default=0)
+    description = Column(String(255), default="")
+    performed_by_user_id = Column(String(64), nullable=True)
+    performed_by_name = Column(String(128), default="POS System")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "customerId": self.customer_id,
+            "invoiceId": self.invoice_id,
+            "txnType": self.txn_type,
+            "pointsDelta": int(self.points_delta or 0),
+            "stampsDelta": int(self.stamps_delta or 0),
+            "balanceAfter": int(self.balance_after or 0),
+            "description": self.description or "",
+            "performedByName": self.performed_by_name or "POS System",
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class StaffAttendanceLogModel(Base):
+    """Daily staff attendance / muster roll log supporting shift tracking and manual marks."""
+    __tablename__ = "staff_attendance_logs"
+    __table_args__ = (
+        UniqueConstraint("salon_id", "staff_id", "work_date", name="uq_staff_attendance_day"),
+        Index("ix_att_salon_date", "salon_id", "work_date"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"att_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    staff_id = Column(String(64), ForeignKey("staff.id", ondelete="CASCADE"), nullable=False, index=True)
+    staff_name = Column(String(128), nullable=False)
+    work_date = Column(String(16), nullable=False, index=True)
+    status = Column(String(24), nullable=False, default="present")
+    clock_in_at = Column(String(32), default="")
+    clock_out_at = Column(String(32), default="")
+    hours_worked = Column(Float, default=0.0)
+    notes = Column(Text, default="")
+    marked_by_user_id = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "staffId": self.staff_id,
+            "staffName": self.staff_name,
+            "workDate": self.work_date,
+            "status": self.status,
+            "clockInAt": self.clock_in_at or "",
+            "clockOutAt": self.clock_out_at or "",
+            "hoursWorked": float(self.hours_worked or 0.0),
+            "notes": self.notes or "",
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class StaffPayoutModel(Base):
+    """Staff salary, commission, tips, bonus, advance/deduction, and payout settlement record."""
+    __tablename__ = "staff_payouts"
+    __table_args__ = (
+        Index("ix_payr_salon_month", "salon_id", "period_month"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"payr_{uuid.uuid4().hex[:12]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    staff_id = Column(String(64), ForeignKey("staff.id", ondelete="CASCADE"), nullable=False, index=True)
+    staff_name = Column(String(128), nullable=False)
+    period_month = Column(String(16), nullable=False, index=True)
+    period_start = Column(String(16), nullable=False)
+    period_end = Column(String(16), nullable=False)
+    days_worked = Column(Float, default=0.0)
+    base_salary_amount = Column(Float, default=0.0)
+    sales_revenue = Column(Float, default=0.0)
+    commission_rate = Column(Float, default=0.0)
+    commission_amount = Column(Float, default=0.0)
+    tips_amount = Column(Float, default=0.0)
+    bonus_amount = Column(Float, default=0.0)
+    deduction_amount = Column(Float, default=0.0)
+    advance_amount = Column(Float, default=0.0)
+    net_payable = Column(Float, default=0.0)
+    paid_amount = Column(Float, default=0.0)
+    status = Column(String(24), nullable=False, default="paid")
+    payment_method = Column(String(32), default="Bank Transfer")
+    payment_reference = Column(String(128), default="")
+    paid_at = Column(DateTime, nullable=True)
+    expense_id = Column(String(64), nullable=True)
+    notes = Column(Text, default="")
+    created_by_user_id = Column(String(64), nullable=True)
+    created_by_name = Column(String(128), default="Salon Manager")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "staffId": self.staff_id,
+            "staffName": self.staff_name,
+            "periodMonth": self.period_month,
+            "periodStart": self.period_start,
+            "periodEnd": self.period_end,
+            "daysWorked": float(self.days_worked or 0.0),
+            "baseSalaryAmount": float(self.base_salary_amount or 0.0),
+            "salesRevenue": float(self.sales_revenue or 0.0),
+            "commissionRate": float(self.commission_rate or 0.0),
+            "commissionAmount": float(self.commission_amount or 0.0),
+            "tipsAmount": float(self.tips_amount or 0.0),
+            "bonusAmount": float(self.bonus_amount or 0.0),
+            "deductionAmount": float(self.deduction_amount or 0.0),
+            "advanceAmount": float(self.advance_amount or 0.0),
+            "netPayable": float(self.net_payable or 0.0),
+            "paidAmount": float(self.paid_amount or 0.0),
+            "status": self.status,
+            "paymentMethod": self.payment_method or "Bank Transfer",
+            "paymentReference": self.payment_reference or "",
+            "paidAt": self.paid_at.isoformat() if self.paid_at else None,
+            "expenseId": self.expense_id,
+            "notes": self.notes or "",
+            "createdByName": self.created_by_name or "Salon Manager",
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
 
 
 

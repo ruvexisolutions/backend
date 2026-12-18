@@ -240,6 +240,60 @@ def ensure_schema_compatibility():
                     else:
                         conn.execute(text("ALTER TABLE invoices ADD COLUMN branch_id VARCHAR(64) DEFAULT ''"))
 
+        # Customers loyalty_card_number, stamps & membership columns
+        if "customers" in tables:
+            c_cols2 = [c["name"] for c in inspector.get_columns("customers")]
+            dt_type = "TIMESTAMPTZ" if is_postgres else "DATETIME"
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("loyalty_card_number", "VARCHAR(32)"),
+                    ("loyalty_stamps", "INTEGER DEFAULT 0"),
+                    ("loyalty_lifetime_points", "INTEGER DEFAULT 0"),
+                    ("membership_plan_id", "VARCHAR(64) DEFAULT ''"),
+                    ("membership_expires_at", dt_type),
+                ]:
+                    if col_name not in c_cols2:
+                        if is_postgres:
+                            conn.execute(text(f"ALTER TABLE customers ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+                        else:
+                            conn.execute(text(f"ALTER TABLE customers ADD COLUMN {col_name} {col_type}"))
+
+        # Staff payroll & salary columns
+        if "staff" in tables:
+            s_cols2 = [c["name"] for c in inspector.get_columns("staff")]
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("base_salary", "FLOAT DEFAULT 0.0"),
+                    ("salary_type", "VARCHAR(32) DEFAULT 'commission_only'"),
+                    ("pay_cycle", "VARCHAR(32) DEFAULT 'monthly'"),
+                    ("payout_upi", "VARCHAR(128) DEFAULT ''"),
+                ]:
+                    if col_name not in s_cols2:
+                        if is_postgres:
+                            conn.execute(text(f"ALTER TABLE staff ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+                        else:
+                            conn.execute(text(f"ALTER TABLE staff ADD COLUMN {col_name} {col_type}"))
+
+        # Invoices membership snapshot & bill-editing audit columns
+        if "invoices" in tables:
+            i_cols2 = [c["name"] for c in inspector.get_columns("invoices")]
+            dt_type = "TIMESTAMPTZ" if is_postgres else "DATETIME"
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("membership_discount_percent", "FLOAT DEFAULT 0.0"),
+                    ("membership_discount_amount", "FLOAT DEFAULT 0.0"),
+                    ("membership_tier_snapshot", "VARCHAR(64) DEFAULT ''"),
+                    ("edited_at", dt_type),
+                    ("edited_by_user_id", "VARCHAR(64)"),
+                    ("edited_by_name", "VARCHAR(128)"),
+                    ("edit_history_json", "TEXT DEFAULT '[]'"),
+                ]:
+                    if col_name not in i_cols2:
+                        if is_postgres:
+                            conn.execute(text(f"ALTER TABLE invoices ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+                        else:
+                            conn.execute(text(f"ALTER TABLE invoices ADD COLUMN {col_name} {col_type}"))
+
         # Expenses branch_id
         if "expenses" in tables:
             exp_cols = [c["name"] for c in inspector.get_columns("expenses")]
@@ -408,7 +462,7 @@ def _resolve_expected_alembic_head() -> str:
                 return heads[0]
     except Exception:
         pass
-    return "0006_prr02b_trial_backfill"
+    return "0010_enterprise_billing_membership_loyalty_payroll"
 
 
 EXPECTED_ALEMBIC_HEAD = _resolve_expected_alembic_head()
@@ -556,6 +610,9 @@ from app.api.v1.assistant_router import assistant_router
 from app.api.v1.ai_receptionist_router import ai_receptionist_router
 from app.api.v1.ai_marketing_router import ai_marketing_router
 from app.api.v1.style_studio_router import style_studio_router
+from app.api.v1.membership_router import membership_router
+from app.api.v1.loyalty_router import loyalty_router
+from app.api.v1.payroll_router import payroll_router
 
 # Include v1 endpoints
 app.include_router(api_v1_router)
@@ -569,6 +626,9 @@ app.include_router(assistant_router)
 app.include_router(ai_receptionist_router)
 app.include_router(ai_marketing_router)
 app.include_router(style_studio_router)
+app.include_router(membership_router)
+app.include_router(loyalty_router)
+app.include_router(payroll_router)
 
 def _evaluate_health_payload() -> tuple[int, dict]:
     """Evaluate lightweight environment, DB identity, and connectivity status without exposing secrets."""

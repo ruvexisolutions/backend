@@ -45,6 +45,19 @@ from app.core.models import (
     PaymentModel,
     WalletTransactionModel,
     RefundModel,
+    MembershipPlanModel,
+    CustomerMembershipModel,
+    LoyaltyConfigModel,
+    LoyaltyTransactionModel,
+    StaffAttendanceLogModel,
+)
+from app.services.crm_loyalty_service import (
+    ensure_customer_loyalty_card_number,
+    get_active_customer_membership,
+    get_effective_loyalty_config,
+    get_loyalty_config_row,
+    calculate_salon_loyalty_earn_points,
+    record_loyalty_transaction,
 )
 from app.core.security import (
     _IS_PRODUCTION,
@@ -64,6 +77,7 @@ from app.core.customer_filters import (
     filter_out_staff_customers,
     is_team_member_contact,
     matches_team_identity,
+    normalize_contact_phone,
 )
 from app.services.razorpay_service import razorpay_service
 from app.services.whatsapp_service import whatsapp_service
@@ -426,15 +440,48 @@ def _settle_pending_invoice_side_effects(
                         detail="Customer no longer has enough loyalty points to settle this pending invoice.",
                     )
                 cust.loyalty_points = int(cust.loyalty_points or 0) - redeem_req
+                record_loyalty_transaction(
+                    db,
+                    salon_id=salon_id,
+                    branch_id=invoice.branch_id or "",
+                    customer=cust,
+                    txn_type="redeem",
+                    points_delta=-redeem_req,
+                    invoice_id=invoice.id,
+                    description=f"Redeemed on invoice {invoice.invoice_number}",
+                    performed_by_user_id=user.id if user else None,
+                    performed_by_name=user.name if user else "POS System",
+                )
 
-            awarded_pts = _calculate_loyalty_earn_points(grand_total_dec)
+            active_mem = get_active_customer_membership(db, salon_id, cust.id)
+            points_mult = float(active_mem.points_multiplier or 1.0) if active_mem else 1.0
+            awarded_pts = calculate_salon_loyalty_earn_points(
+                db, salon_id, grand_total_dec, default_rate=LOYALTY_EARN_RATE, points_multiplier=points_mult
+            )
             invoice.points_earned = awarded_pts
             cust.total_visits = int(cust.total_visits or 0) + 1
             cust.visits_count = cust.total_visits
             cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + grand_total_dec))
             cust.total_spent = cust.total_spend
             cust.loyalty_points = int(cust.loyalty_points or 0) + awarded_pts
+            cust.loyalty_lifetime_points = int(cust.loyalty_lifetime_points or 0) + awarded_pts
+            cust.loyalty_stamps = int(cust.loyalty_stamps or 0) + 1
             cust.last_visit_date = datetime.utcnow().strftime("%Y-%m-%d")
+            ensure_customer_loyalty_card_number(db, cust)
+            if awarded_pts > 0 or True:
+                record_loyalty_transaction(
+                    db,
+                    salon_id=salon_id,
+                    branch_id=invoice.branch_id or "",
+                    customer=cust,
+                    txn_type="earn",
+                    points_delta=awarded_pts,
+                    stamps_delta=1,
+                    invoice_id=invoice.id,
+                    description=f"Earned on settled invoice {invoice.invoice_number}",
+                    performed_by_user_id=user.id if user else None,
+                    performed_by_name=user.name if user else "POS System",
+                )
 
     agg_needed: Dict[str, int] = {}
     inv_cache: Dict[str, InventoryModel] = {}
@@ -1075,6 +1122,194 @@ def _phone_tail10(val: Optional[str]) -> str:
     return digits[-10:] if len(digits) >= 10 else ""
 
 
+_PLACEHOLDER_CUSTOMER_NAMES = {
+    "",
+    "walk-in guest",
+    "walk-in customer",
+    "walkin",
+    "guest",
+    "anonymous",
+    "walk-in",
+    "valued guest",
+    "valued client",
+    "new client",
+    "salon guest",
+    "block",
+    "blocked",
+    "break",
+    "time block",
+}
+
+
+def _is_placeholder_customer_name(val: Any) -> bool:
+    norm = " ".join(str(val or "").strip().lower().split())
+    return norm in _PLACEHOLDER_CUSTOMER_NAMES
+
+
+def _find_salon_customer_by_phone(
+    db: Session,
+    salon_id: str,
+    phone: Any,
+    *,
+    lock_row: bool = False,
+) -> Optional[CustomerModel]:
+    """Finds the first salon CustomerModel matching canonical tail/local digits regardless of formatting."""
+    target_key = normalize_contact_phone(phone)
+    if not target_key:
+        return None
+    candidates = (
+        db.query(CustomerModel)
+        .filter(CustomerModel.salon_id == salon_id)
+        .order_by(CustomerModel.created_at.asc(), CustomerModel.id.asc())
+        .all()
+    )
+    matched = next(
+        (c for c in candidates if normalize_contact_phone(c.phone) == target_key),
+        None,
+    )
+    if matched and lock_row:
+        matched = apply_for_update(
+            db.query(CustomerModel).filter(
+                CustomerModel.id == matched.id,
+                CustomerModel.salon_id == salon_id,
+            ),
+            db,
+        ).first()
+    return matched
+
+
+def _upsert_salon_customer(
+    db: Session,
+    *,
+    salon_id: str,
+    branch_id: str = "",
+    name: Any = "",
+    phone: Any = "",
+    email: Any = "",
+    gender: Any = "",
+    birthday: Any = "",
+    notes: Any = "",
+    preferred_staff: Any = "",
+    assigned_staff_id: Any = "",
+    tags: Optional[List[str]] = None,
+    last_visit_date: Optional[str] = None,
+    last_service: Optional[str] = None,
+    caller: Optional[UserModel] = None,
+    linked_staff: Optional[StaffModel] = None,
+    allow_create_without_phone: bool = False,
+    append_consultation_notes: bool = False,
+    lock_row: bool = False,
+) -> Optional[CustomerModel]:
+    """Finds or creates a non-team salon customer without phone-format duplicates."""
+    clean_name = str(name or "").strip()
+    clean_phone = str(phone or "").strip()
+    clean_email = str(email or "").strip()
+    phone_key = normalize_contact_phone(clean_phone)
+
+    if phone_key:
+        existing = _find_salon_customer_by_phone(
+            db, salon_id, clean_phone, lock_row=lock_row
+        )
+        if existing:
+            if caller is not None:
+                assert_record_branch_access(caller, salon_id, existing.branch_id, db)
+                if is_staff_user(caller):
+                    eff_branch = branch_id or resolve_user_branch_id(caller, salon_id, db)
+                    owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                        db, salon_id, eff_branch, linked_staff, caller
+                    )
+                    if not _is_customer_owned_by_staff(
+                        existing, linked_staff, owned_cids, owned_phones
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Access restricted: this client belongs to another stylist in your branch.",
+                        )
+            if clean_name and not _is_placeholder_customer_name(clean_name) and _is_placeholder_customer_name(existing.name):
+                existing.name = clean_name[:128]
+            if branch_id and not (existing.branch_id or "").strip():
+                existing.branch_id = branch_id
+            if clean_email and not (existing.email or "").strip():
+                existing.email = clean_email
+            if birthday and not (existing.birthday or "").strip():
+                existing.birthday = str(birthday).strip()
+            if preferred_staff and not (existing.preferred_staff or "").strip():
+                existing.preferred_staff = str(preferred_staff).strip()
+            if last_visit_date:
+                existing.last_visit_date = str(last_visit_date).strip()
+            if last_service and not (existing.last_service or "").strip():
+                existing.last_service = str(last_service).strip()
+            notes_str = str(notes or "").strip()
+            if notes_str:
+                if append_consultation_notes:
+                    old_notes = (existing.notes or "").strip()
+                    existing.notes = f"{notes_str}\n---\n{old_notes}" if old_notes else notes_str
+                elif not (existing.notes or "").strip():
+                    existing.notes = notes_str
+            return existing
+    elif not allow_create_without_phone:
+        return None
+    elif not _is_placeholder_customer_name(clean_name):
+        name_low = clean_name.lower()
+        name_match = next(
+            (
+                c
+                for c in db.query(CustomerModel)
+                .filter(CustomerModel.salon_id == salon_id)
+                .all()
+                if (c.name or "").strip().lower() == name_low
+                and not normalize_contact_phone(c.phone)
+                and (not branch_id or not (c.branch_id or "").strip() or (c.branch_id or "").strip() == branch_id)
+            ),
+            None,
+        )
+        if name_match:
+            if caller is not None:
+                assert_record_branch_access(caller, salon_id, name_match.branch_id, db)
+            return name_match
+
+    if _is_placeholder_customer_name(clean_name):
+        return None
+
+    notes_str = str(notes or "").strip()
+    if is_team_member_contact(
+        db,
+        salon_id,
+        name=clean_name,
+        phone=clean_phone,
+        email=clean_email,
+        notes=notes_str,
+    ):
+        return None
+
+    cust = CustomerModel(
+        id=f"cst_{uuid.uuid4().hex[:12]}",
+        salon_id=salon_id,
+        branch_id=branch_id or "",
+        name=clean_name[:128],
+        phone=clean_phone[:32],
+        email=clean_email[:128],
+        gender=str(gender or "Female").capitalize(),
+        birthday=str(birthday or "").strip(),
+        total_visits=0,
+        visits_count=0,
+        total_spend=0.0,
+        total_spent=0.0,
+        loyalty_points=50,
+        last_visit_date=str(last_visit_date or datetime.utcnow().strftime("%Y-%m-%d")),
+        tags_json=json.dumps(tags or ["Client"]),
+        notes=notes_str,
+        last_service=str(last_service or "").strip(),
+        preferred_staff=str(preferred_staff or "").strip(),
+        assigned_staff_id=str(assigned_staff_id or "").strip(),
+        vip_tier="Silver Member",
+    )
+    ensure_customer_loyalty_card_number(db, cust)
+    db.add(cust)
+    db.flush()
+    return cust
+
+
 def _filter_feedbacks_for_scope(
     feedbacks: list,
     *,
@@ -1225,18 +1460,52 @@ def serialize_salon_for_role(
     return data
 
 
-def serialize_staff_for_role(member: StaffModel, user: UserModel) -> Dict[str, Any]:
-    """Strips manager-only commission and revenue fields from non-manager responses."""
+def serialize_staff_for_role(
+    member: StaffModel,
+    user: UserModel,
+    linked_system_role: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strips manager-only commission, salary, and revenue fields from non-manager responses."""
     data = member.to_dict()
-    if not is_manager_or_admin(user):
+    if is_manager_or_admin(user):
+        data["systemRole"] = (linked_system_role or "").upper()
+    else:
         for key in (
             "commissionRate",
             "todayEarnings",
             "todayCommission",
             "todayRevenue",
+            "baseSalary",
+            "salaryType",
+            "payCycle",
+            "payoutUpi",
         ):
             data.pop(key, None)
     return data
+
+
+def _attach_staff_system_roles(
+    db: Session,
+    salon_id: str,
+    staff_list: List[StaffModel],
+    user: UserModel,
+) -> List[Dict[str, Any]]:
+    if not is_manager_or_admin(user):
+        return [serialize_staff_for_role(st, user) for st in staff_list]
+    users = db.query(UserModel).filter(UserModel.salon_id == salon_id).all()
+    role_by_email = {(u.email or "").strip().lower(): (u.role or "").upper() for u in users if u.email}
+    role_by_phone = {}
+    for u in users:
+        digits = "".join(c for c in (u.phone or "") if c.isdigit())
+        if len(digits) >= 10:
+            role_by_phone[digits[-10:]] = (u.role or "").upper()
+    out: List[Dict[str, Any]] = []
+    for st in staff_list:
+        em = (st.email or "").strip().lower()
+        ph = "".join(c for c in (st.phone or "") if c.isdigit())
+        sys_role = role_by_email.get(em) or (role_by_phone.get(ph[-10:]) if len(ph) >= 10 else None) or ""
+        out.append(serialize_staff_for_role(st, user, linked_system_role=sys_role))
+    return out
 
 
 def serialize_inventory_for_role(item: InventoryModel, user: UserModel) -> Dict[str, Any]:
@@ -1304,7 +1573,7 @@ def get_bootstrap_data(
         filtered_staff = [linked_st] if linked_st else []
 
     customers = [c.to_dict() for c in filtered_customers]
-    staff = [serialize_staff_for_role(st, user) for st in filtered_staff]
+    staff = _attach_staff_system_roles(db, salon_id, filtered_staff, user)
     appointments = [a.to_dict() for a in filtered_appts]
     invoices = [inv.to_dict() for inv in filtered_invoices]
 
@@ -1352,6 +1621,34 @@ def get_bootstrap_data(
         followups = [flw.to_dict() for flw in all_followups]
         feedbacks = [fb.to_dict() for fb in all_feedbacks]
 
+    plans_q = (
+        db.query(MembershipPlanModel)
+        .filter(MembershipPlanModel.salon_id == salon_id, MembershipPlanModel.is_active == True)
+        .all()
+    )
+    membership_plans = [
+        p.to_dict()
+        for p in plans_q
+        if not auth_branch_id or p.all_branches or not (p.branch_id or "").strip() or p.branch_id == auth_branch_id
+    ]
+    loyalty_config = get_effective_loyalty_config(db, salon_id)
+    visible_cust_ids = {c.id for c in filtered_customers}
+    active_memberships = []
+    if visible_cust_ids:
+        now_utc = datetime.utcnow()
+        mem_rows = (
+            db.query(CustomerMembershipModel)
+            .filter(
+                CustomerMembershipModel.salon_id == salon_id,
+                CustomerMembershipModel.customer_id.in_(visible_cust_ids),
+                CustomerMembershipModel.status == "active",
+            )
+            .all()
+        )
+        for mr in mem_rows:
+            if not mr.expires_at or mr.expires_at >= now_utc:
+                active_memberships.append(mr.to_dict())
+
     return {
         "salon": serialize_salon_for_role(salon, user, db=db, branch_id=auth_branch_id),
         "user": serialize_user_effective(user, db=db, salon=salon),
@@ -1363,6 +1660,9 @@ def get_bootstrap_data(
         "invoices": invoices,
         "followUps": followups,
         "feedbacks": feedbacks,
+        "membershipPlans": membership_plans,
+        "loyaltyConfig": loyalty_config,
+        "activeMemberships": active_memberships,
     }
 
 
@@ -3054,6 +3354,16 @@ def update_branch(
     if not branch:
         raise HTTPException(status_code=404, detail="Branch not found")
 
+    if "phone" in data and str(data.get("phone") or "").strip():
+        next_phone = str(data.get("phone") or "").strip()
+        if normalize_contact_phone(next_phone):
+            dup_phone_cust = _find_salon_customer_by_phone(db, salon.id, next_phone)
+            if dup_phone_cust and dup_phone_cust.id != customer.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A customer with phone {next_phone} already exists in your salon ({dup_phone_cust.name}).",
+                )
+
     for k, v in data.items():
         if k == "name": branch.name = v
         elif k == "address": branch.address = v
@@ -3173,37 +3483,45 @@ def create_customer(
             detail="This contact belongs to a salon staff member or team user and cannot be added to Customers.",
         )
 
-    # Duplicate detection by phone number in this salon
-    if digits and len(digits) >= 10:
-        existing = db.query(CustomerModel).filter(
-            CustomerModel.salon_id == salon.id,
-            CustomerModel.phone.ilike(f"%{digits[-10:]}%")
-        ).first()
-        if existing:
-            assert_record_branch_access(user, salon.id, existing.branch_id, db)
-            if is_staff_user(user):
-                owned_cids, owned_phones = _build_staff_customer_ownership_sets(
-                    db, salon.id, effective_branch_id, linked_staff, user
-                )
-                if not _is_customer_owned_by_staff(existing, linked_staff, owned_cids, owned_phones):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="This client is assigned to another stylist in your branch.",
-                    )
-            if data.get("updateExisting") or data.get("merge"):
-                if data.get("name"): existing.name = data["name"]
-                if data.get("email"): existing.email = data["email"]
-                if data.get("notes"): existing.notes = data["notes"]
-                if data.get("allergies"): existing.allergies = data["allergies"]
-                db.commit()
-                db.refresh(existing)
-                return existing.to_dict()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"A customer with phone {phone_input} already exists in your salon ({existing.name})."
+    # Duplicate detection by canonical phone number in this salon (handles spaces/dashes/+91 variants)
+    existing = _find_salon_customer_by_phone(db, salon.id, phone_input)
+    if existing:
+        assert_record_branch_access(user, salon.id, existing.branch_id, db)
+        if is_staff_user(user):
+            owned_cids, owned_phones = _build_staff_customer_ownership_sets(
+                db, salon.id, effective_branch_id, linked_staff, user
             )
+            if not _is_customer_owned_by_staff(existing, linked_staff, owned_cids, owned_phones):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This client is assigned to another stylist in your branch.",
+                )
+        if data.get("updateExisting") or data.get("merge"):
+            if data.get("name") and not _is_placeholder_customer_name(data.get("name")):
+                existing.name = str(data["name"]).strip()
+            if phone_input and not (existing.phone or "").strip():
+                existing.phone = phone_input
+            if data.get("email"): existing.email = data["email"]
+            if data.get("gender"): existing.gender = str(data["gender"]).capitalize()
+            if data.get("birthday") or data.get("dob") or data.get("dateOfBirth"):
+                existing.birthday = str(data.get("birthday") or data.get("dob") or data.get("dateOfBirth") or "").strip()
+            if data.get("notes"): existing.notes = data["notes"]
+            if data.get("allergies"): existing.allergies = data["allergies"]
+            if data.get("formulaNotes"): existing.formula_notes = data["formulaNotes"]
+            if effective_branch_id and not (existing.branch_id or "").strip():
+                existing.branch_id = effective_branch_id
+            db.commit()
+            db.refresh(existing)
+            return existing.to_dict()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A customer with phone {phone_input} already exists in your salon ({existing.name})."
+        )
 
     tags = data.get("tags") or ["Client"]
+    loy_cfg = get_loyalty_config_row(db, salon.id)
+    default_pts = loy_cfg.welcome_bonus_points if (loy_cfg and loy_cfg.welcome_bonus_points is not None) else 50
+    init_pts = int(data["loyaltyPoints"]) if "loyaltyPoints" in data and data.get("loyaltyPoints") is not None else int(default_pts)
     customer = CustomerModel(
         id=f"cst_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
@@ -3217,7 +3535,8 @@ def create_customer(
         visits_count=int(data.get("visitsCount") or data.get("totalVisits") or 0),
         total_spend=float(data.get("totalSpend") or data.get("totalSpent") or 0.0),
         total_spent=float(data.get("totalSpent") or data.get("totalSpend") or 0.0),
-        loyalty_points=int(data.get("loyaltyPoints") or 50),
+        loyalty_points=init_pts,
+        loyalty_lifetime_points=max(0, init_pts),
         last_visit_date=data.get("lastVisitDate") or datetime.utcnow().strftime("%Y-%m-%d"),
         tags_json=json.dumps(tags),
         notes=data.get("notes", ""),
@@ -3237,7 +3556,21 @@ def create_customer(
         allergies=data.get("allergies", "None Reported"),
         rebooking_cadence_days=int(data.get("rebookingCadenceDays") or 28),
     )
+    ensure_customer_loyalty_card_number(db, customer)
     db.add(customer)
+    db.flush()
+    if init_pts > 0:
+        record_loyalty_transaction(
+            db,
+            salon_id=salon.id,
+            branch_id=effective_branch_id or "",
+            customer=customer,
+            txn_type="bonus",
+            points_delta=init_pts,
+            description="Welcome loyalty bonus points",
+            performed_by_user_id=user.id,
+            performed_by_name=user.name,
+        )
     db.commit()
     db.refresh(customer)
     return customer.to_dict()
@@ -3308,15 +3641,19 @@ def import_customers(
     updated_count = 0
     skipped_count = 0
     team_identities = collect_team_identities(db, salon.id)
+    existing_by_phone: Dict[str, CustomerModel] = {}
+    for c_row in db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all():
+        p_key = normalize_contact_phone(c_row.phone)
+        if p_key and p_key not in existing_by_phone:
+            existing_by_phone[p_key] = c_row
 
     for itm in clients_list:
         raw_phone = str(itm.get("phone", "")).strip()
-        digits = "".join(filter(str.isdigit, raw_phone))
-        if not raw_phone or len(digits) < 10:
+        phone_normalized = normalize_contact_phone(raw_phone)
+        if not raw_phone or not phone_normalized or len(phone_normalized) < 10:
             skipped_count += 1
             continue
 
-        phone_normalized = digits[-10:]
         name = str(itm.get("name") or "Valued Client").strip()
         if name.islower():
             name = name.title()
@@ -3331,10 +3668,7 @@ def import_customers(
             skipped_count += 1
             continue
 
-        existing = db.query(CustomerModel).filter(
-            CustomerModel.salon_id == salon.id,
-            CustomerModel.phone.ilike(f"%{phone_normalized}%")
-        ).first()
+        existing = existing_by_phone.get(phone_normalized)
 
         if existing:
             if duplicate_strategy == "merge":
@@ -3377,6 +3711,7 @@ def import_customers(
             formula_notes=str(itm.get("formulaNotes") or ""),
         )
         db.add(cst)
+        existing_by_phone[phone_normalized] = cst
         imported_count += 1
 
     db.commit()
@@ -3462,6 +3797,16 @@ def update_customer(
             user, salon.id, data.get("branchId") or data.get("branch_id"), db
         )
         customer.branch_id = resolved_b or ""
+
+    if "phone" in data and str(data.get("phone") or "").strip():
+        next_phone = str(data.get("phone") or "").strip()
+        if normalize_contact_phone(next_phone):
+            dup_phone_cust = _find_salon_customer_by_phone(db, salon.id, next_phone)
+            if dup_phone_cust and dup_phone_cust.id != customer.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A customer with phone {next_phone} already exists in your salon ({dup_phone_cust.name}).",
+                )
 
     for k, v in data.items():
         if k == "name": customer.name = v
@@ -3772,6 +4117,16 @@ def update_service(
     else:
         branch_id = resolve_authorized_branch_id(user, salon.id, req_branch_id, db) or ""
 
+    if "phone" in data and str(data.get("phone") or "").strip():
+        next_phone = str(data.get("phone") or "").strip()
+        if normalize_contact_phone(next_phone):
+            dup_phone_cust = _find_salon_customer_by_phone(db, salon.id, next_phone)
+            if dup_phone_cust and dup_phone_cust.id != customer.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A customer with phone {next_phone} already exists in your salon ({dup_phone_cust.name}).",
+                )
+
     for k, v in data.items():
         if k == "name": service.name = v
         elif k == "category": service.category = v
@@ -3839,7 +4194,7 @@ def get_staff(
     if is_staff_user(user):
         linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
         staff = [linked_st] if linked_st else []
-    return [serialize_staff_for_role(st, user) for st in staff]
+    return _attach_staff_system_roles(db, salon.id, staff, user)
 
 
 @router.post("/staff", tags=["Staff"])
@@ -3861,6 +4216,14 @@ def create_staff(
         specialties = ["Hair Specialist"]
     raw_comm = data.get("commissionRate")
     commission_rate = float(raw_comm) if raw_comm is not None and str(raw_comm).strip() != "" else 15.0
+    raw_base_sal = data.get("baseSalary")
+    base_salary = max(0.0, float(raw_base_sal)) if raw_base_sal is not None and str(raw_base_sal).strip() != "" else 0.0
+    salary_type = str(data.get("salaryType") or ("base_plus_commission" if base_salary > 0 and commission_rate > 0 else "commission_only")).strip().lower()
+    if salary_type not in ("commission_only", "base_plus_commission", "fixed_salary"):
+        salary_type = "commission_only"
+    pay_cycle = str(data.get("payCycle") or "monthly").strip().lower()
+    if pay_cycle not in ("monthly", "weekly"):
+        pay_cycle = "monthly"
     raw_rating = data.get("rating")
     rating_val = float(raw_rating) if raw_rating is not None and str(raw_rating).strip() != "" else None
     new_staff = StaffModel(
@@ -3872,6 +4235,10 @@ def create_staff(
         email=(data.get("email") or "").strip().lower(),
         role=(data.get("role") or "Stylist").strip(),
         commission_rate=commission_rate,
+        base_salary=base_salary,
+        salary_type=salary_type,
+        pay_cycle=pay_cycle,
+        payout_upi=str(data.get("payoutUpi") or "").strip(),
         is_clocked_in=bool(data.get("isClockedIn", True)),
         clocked_in_at=(datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%I:%M %p"),
         avatar=(data.get("avatar") or "").strip(),
@@ -3882,7 +4249,7 @@ def create_staff(
     db.add(new_staff)
     db.commit()
     db.refresh(new_staff)
-    return new_staff.to_dict()
+    return _attach_staff_system_roles(db, salon.id, [new_staff], user)[0]
 
 
 @router.put("/staff/{staff_id}", tags=["Staff"])
@@ -3929,6 +4296,18 @@ def update_staff(
                 member.role = clean_role
         elif k == "commissionRate" and v is not None and str(v).strip() != "":
             member.commission_rate = float(v)
+        elif k == "baseSalary" and v is not None and str(v).strip() != "":
+            member.base_salary = max(0.0, float(v))
+        elif k == "salaryType" and v is not None:
+            st_type = str(v).strip().lower()
+            if st_type in ("commission_only", "base_plus_commission", "fixed_salary"):
+                member.salary_type = st_type
+        elif k == "payCycle" and v is not None:
+            pc = str(v).strip().lower()
+            if pc in ("monthly", "weekly"):
+                member.pay_cycle = pc
+        elif k == "payoutUpi" and v is not None:
+            member.payout_upi = str(v).strip()
         elif k == "isClockedIn" and v is not None:
             member.is_clocked_in = bool(v)
         elif k == "isActive" and v is not None:
@@ -3952,30 +4331,42 @@ def update_staff(
         elif k == "todayCommission" and v is not None:
             member.today_commission = float(v)
 
-    # Keep linked non-manager login account contact info synchronized when staff is edited
+    # Keep linked non-manager login account contact info & access role synchronized
     _mgr_roles = ("SALON_MANAGER", "OWNER", "MANAGER", "ADMIN", "MASTER_ADMIN")
+    linked_user = None
     if old_email:
         linked_user = db.query(UserModel).filter(
             UserModel.salon_id == salon.id,
             UserModel.email.ilike(old_email),
             ~func.upper(func.coalesce(UserModel.role, "")).in_(_mgr_roles),
         ).first()
-        if linked_user:
-            if "name" in data and member.name:
-                linked_user.name = member.name
-            if "phone" in data:
-                linked_user.phone = member.phone
-            if "email" in data and member.email and member.email != old_email:
-                email_taken = db.query(UserModel).filter(
-                    UserModel.email.ilike(member.email),
-                    UserModel.id != linked_user.id,
-                ).first()
-                if not email_taken:
-                    linked_user.email = member.email
+    elif member.phone:
+        p_digits = "".join(c for c in member.phone if c.isdigit())
+        if len(p_digits) >= 10:
+            linked_user = db.query(UserModel).filter(
+                UserModel.salon_id == salon.id,
+                UserModel.phone.ilike(f"%{p_digits[-10:]}%"),
+                ~func.upper(func.coalesce(UserModel.role, "")).in_(_mgr_roles),
+            ).first()
+    if linked_user:
+        if "name" in data and member.name:
+            linked_user.name = member.name
+        if "phone" in data:
+            linked_user.phone = member.phone
+        if "email" in data and member.email and member.email != old_email:
+            email_taken = db.query(UserModel).filter(
+                UserModel.email.ilike(member.email),
+                UserModel.id != linked_user.id,
+            ).first()
+            if not email_taken:
+                linked_user.email = member.email
+        if "systemRole" in data and str(data.get("systemRole") or "").strip():
+            req_sys_role = _normalize_invitation_role(data.get("systemRole"))
+            linked_user.role = req_sys_role
 
     db.commit()
     db.refresh(member)
-    return member.to_dict()
+    return _attach_staff_system_roles(db, salon.id, [member], user)[0]
 
 
 @router.post("/staff/{staff_id}/toggle-clock", tags=["Staff"])
@@ -4001,13 +4392,49 @@ def toggle_clock(
             )
 
     next_state = not member.is_clocked_in
+    ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
+    time_label = ist_now.strftime("%I:%M %p")
+    today_iso = ist_now.strftime("%Y-%m-%d")
     member.is_clocked_in = next_state
     member.status = "clocked_in" if next_state else "clocked_out"
-    member.clocked_in_at = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%I:%M %p") if next_state else ""
+    member.clocked_in_at = time_label if next_state else ""
+
+    att_log = (
+        db.query(StaffAttendanceLogModel)
+        .filter(
+            StaffAttendanceLogModel.salon_id == salon.id,
+            StaffAttendanceLogModel.staff_id == member.id,
+            StaffAttendanceLogModel.work_date == today_iso,
+        )
+        .first()
+    )
+    if not att_log:
+        att_log = StaffAttendanceLogModel(
+            id=f"att_{uuid.uuid4().hex[:14]}",
+            salon_id=salon.id,
+            branch_id=member.branch_id or "",
+            staff_id=member.id,
+            staff_name=member.name,
+            work_date=today_iso,
+            status="present",
+            clock_in_at=time_label if next_state else "",
+            clock_out_at="" if next_state else time_label,
+            hours_worked=8.0,
+            marked_by_user_id=user.id,
+            created_at=datetime.utcnow(),
+        )
+        db.add(att_log)
+    else:
+        att_log.status = "present"
+        if next_state:
+            att_log.clock_in_at = att_log.clock_in_at or time_label
+            att_log.clock_out_at = ""
+        else:
+            att_log.clock_out_at = time_label
 
     db.commit()
     db.refresh(member)
-    return member.to_dict()
+    return _attach_staff_system_roles(db, salon.id, [member], user)[0]
 
 
 @router.delete("/staff/{staff_id}", tags=["Staff"])
@@ -4124,6 +4551,16 @@ def update_inventory(
     ).first()
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
+
+    if "phone" in data and str(data.get("phone") or "").strip():
+        next_phone = str(data.get("phone") or "").strip()
+        if normalize_contact_phone(next_phone):
+            dup_phone_cust = _find_salon_customer_by_phone(db, salon.id, next_phone)
+            if dup_phone_cust and dup_phone_cust.id != customer.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A customer with phone {next_phone} already exists in your salon ({dup_phone_cust.name}).",
+                )
 
     for k, v in data.items():
         if k == "name": item.name = v
@@ -4371,6 +4808,12 @@ def create_appointment(
         )
         effective_branch_id = primary_branch.id if primary_branch else "Flagship"
     req_cust_id = data.get("customerId")
+    cust_rec: Optional[CustomerModel] = None
+    linked_st_caller = (
+        resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
+        if is_staff_user(user)
+        else None
+    )
     if req_cust_id and not str(req_cust_id).startswith("tmp_") and str(req_cust_id) != "cst_walkin":
         cust_rec = db.query(CustomerModel).filter(
             CustomerModel.id == req_cust_id,
@@ -4380,11 +4823,10 @@ def create_appointment(
             raise HTTPException(status_code=404, detail="Customer not found in this salon")
         assert_record_branch_access(user, salon.id, cust_rec.branch_id, db)
         if is_staff_user(user):
-            linked_st_chk = resolve_linked_staff_record(db, user, salon.id, branch_id=effective_branch_id)
             owned_cids, owned_phones = _build_staff_customer_ownership_sets(
-                db, salon.id, effective_branch_id, linked_st_chk, user
+                db, salon.id, effective_branch_id, linked_st_caller, user
             )
-            if not _is_customer_owned_by_staff(cust_rec, linked_st_chk, owned_cids, owned_phones):
+            if not _is_customer_owned_by_staff(cust_rec, linked_st_caller, owned_cids, owned_phones):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access restricted: you can only book appointments for your own clients.",
@@ -4488,13 +4930,52 @@ def create_appointment(
         else int(data.get("durationMinutes") or 45)
     )
 
+    raw_cust_name = str(data.get("customerName") or "").strip()
+    raw_cust_phone = str(data.get("customerPhone") or "").strip()
+    is_block_slot = (
+        str(data.get("status") or "").strip().lower() == "blocked"
+        or str(data.get("type") or "").strip().lower() == "block"
+    )
+    if cust_rec is None and not is_block_slot:
+        cust_rec = _upsert_salon_customer(
+            db,
+            salon_id=salon.id,
+            branch_id=effective_branch_id,
+            name=raw_cust_name,
+            phone=raw_cust_phone,
+            email=data.get("customerEmail"),
+            gender=data.get("gender") or data.get("customerGender"),
+            birthday=data.get("birthday") or data.get("dob") or data.get("dateOfBirth"),
+            notes=data.get("notes"),
+            preferred_staff=staff_name_val,
+            assigned_staff_id=linked_st_caller.id if linked_st_caller else "",
+            tags=["Walk-In"] if str(data.get("source") or "").strip().lower() == "front_desk" else ["Appointment"],
+            last_visit_date=date_val,
+            last_service=combined_service_name,
+            caller=user,
+            linked_staff=linked_st_caller,
+            allow_create_without_phone=False,
+        )
+
+    final_apt_cust_id = (
+        cust_rec.id
+        if cust_rec
+        else (data.get("customerId") or f"cst_walkin_{uuid.uuid4().hex[:6]}")
+    )
+    final_apt_cust_name = (
+        raw_cust_name
+        if (raw_cust_name and not _is_placeholder_customer_name(raw_cust_name))
+        else (cust_rec.name if cust_rec else (raw_cust_name or "Walk-in Guest"))
+    )
+    final_apt_cust_phone = raw_cust_phone or (cust_rec.phone if cust_rec else "")
+
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
         branch_id=effective_branch_id,
-        customer_id=data.get("customerId") or f"cst_walkin_{uuid.uuid4().hex[:6]}",
-        customer_name=data.get("customerName", "Walk-in Guest"),
-        customer_phone=data.get("customerPhone", ""),
+        customer_id=final_apt_cust_id,
+        customer_name=final_apt_cust_name,
+        customer_phone=final_apt_cust_phone,
         staff_id=staff_id_val,
         staff_name=staff_name_val,
         service_id=data.get("serviceId") or (init_services[0].get("serviceId", "") if init_services else ""),
@@ -4552,7 +5033,10 @@ def create_appointment(
         except Exception:
             pass
 
-    return apt.to_dict()
+    apt_res = apt.to_dict()
+    if cust_rec is not None:
+        apt_res["customer"] = cust_rec.to_dict()
+    return apt_res
 
 
 @router.put("/appointments/{appointment_id}", tags=["Appointments"])
@@ -5089,74 +5573,65 @@ def create_invoice(
                     detail="Access restricted: you can only bill your own clients.",
                 )
 
-    # Look up by phone if not found by ID
-    if not cust and cust_phone:
-        clean_p = "".join(ch for ch in cust_phone if ch.isdigit())[-10:]
-        if len(clean_p) == 10:
-            cust = apply_for_update(
-                db.query(CustomerModel).filter(
-                    CustomerModel.salon_id == salon_id,
-                    CustomerModel.phone.like(f"%{clean_p}")
-                ),
-                db,
-            ).first()
-            if cust:
-                assert_record_branch_access(user, salon_id, cust.branch_id, db)
-                if staff_caller:
-                    owned_cids, owned_phones = _build_staff_customer_ownership_sets(
-                        db, salon_id, effective_branch_id, staff_caller, user
-                    )
-                    if not _is_customer_owned_by_staff(cust, staff_caller, owned_cids, owned_phones):
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Access restricted: you can only bill your own clients.",
-                        )
-
-    # If new customer with valid name, auto-register in salon CRM (unless belonging to salon staff/team)
-    if (
-        not cust
-        and cust_name
-        and cust_name.lower() not in ["walk-in guest", "walk-in customer", "walkin", "guest", "anonymous", "walk-in"]
-        and not is_team_member_contact(
+    # Look up by canonical phone digits or create without duplicate if not found by ID
+    if not cust:
+        cust = _upsert_salon_customer(
             db,
-            salon_id,
-            name=cust_name,
-            phone=cust_phone,
-            notes="Auto-registered during checkout",
-        )
-    ):
-        new_cust_id = f"cst_{uuid.uuid4().hex[:12]}"
-        cust = CustomerModel(
-            id=new_cust_id,
             salon_id=salon_id,
             branch_id=effective_branch_id,
             name=cust_name,
             phone=cust_phone,
-            email=str(data.get("customerEmail") or "").strip(),
-            gender=str(data.get("gender") or data.get("customerGender") or "Female").capitalize(),
-            birthday=str(data.get("birthday") or data.get("dob") or data.get("customerDob") or "").strip(),
-            total_visits=0,
-            visits_count=0,
-            total_spend=0.0,
-            total_spent=0.0,
-            loyalty_points=50,
-            vip_tier="Silver Member",
+            email=data.get("customerEmail"),
+            gender=data.get("gender") or data.get("customerGender") or "Female",
+            birthday=data.get("birthday") or data.get("dob") or data.get("customerDob") or "",
+            notes="Auto-registered during checkout",
             preferred_staff=staff_caller.name if staff_caller else "",
             assigned_staff_id=staff_caller.id if staff_caller else "",
-            notes="Auto-registered during checkout",
+            tags=["Client"],
+            caller=user,
+            linked_staff=staff_caller,
+            allow_create_without_phone=True,
+            lock_row=True,
         )
-        db.add(cust)
-        db.flush()
 
     requested_status = str(data.get("status") or data.get("paymentStatus") or "paid").strip().lower()
     if requested_status not in ("paid", "pending"):
         raise HTTPException(status_code=400, detail="Invalid initial invoice status. Allowed: 'paid' or 'pending'.")
 
+    membership_discount_percent = 0.0
+    membership_discount_amount = 0.0
+    membership_tier_snapshot = ""
+    if cust:
+        active_mem = get_active_customer_membership(db, salon_id, cust.id)
+        if (
+            active_mem
+            and float(active_mem.discount_percent or 0.0) > 0.0
+            and discount_percent_dec == Decimal("0.00")
+            and discount_amount_dec == Decimal("0.00")
+            and data.get("applyMembershipDiscount") is not False
+        ):
+            mem_pct_dec = quantize_money(to_decimal(active_mem.discount_percent, "0.00"))
+            mem_amt_dec = quantize_money((computed_subtotal_dec * mem_pct_dec) / Decimal("100.00"))
+            discount_percent_dec = mem_pct_dec
+            discount_amount_dec = mem_amt_dec
+            discount_percent = float(mem_pct_dec)
+            discount_amount = float(mem_amt_dec)
+            membership_discount_percent = discount_percent
+            membership_discount_amount = discount_amount
+            membership_tier_snapshot = active_mem.plan_name or active_mem.tier_code or cust.vip_tier or ""
+            taxable_amount_dec = max(Decimal("0.00"), quantize_money(computed_subtotal_dec - discount_amount_dec))
+
+    loy_cfg_row = get_loyalty_config_row(db, salon_id)
+    point_value_dec = (
+        to_decimal(loy_cfg_row.point_value_inr, "1.00")
+        if (loy_cfg_row and loy_cfg_row.point_value_inr and float(loy_cfg_row.point_value_inr) > 0)
+        else Decimal("1.00")
+    )
     if points_redeemed > 0 and cust:
-        # Validate customer has enough points: 1 point = ₹1; defer debit if invoice starts pending
         actual_redeem = min(points_redeemed, int(cust.loyalty_points or 0))
-        points_discount_dec = min(Decimal(actual_redeem), taxable_amount_dec)
-        points_redeemed = int(points_discount_dec)
+        max_pts_for_taxable = int((taxable_amount_dec / point_value_dec)) if point_value_dec > Decimal("0") else actual_redeem
+        points_redeemed = min(actual_redeem, max_pts_for_taxable)
+        points_discount_dec = min(quantize_money(Decimal(points_redeemed) * point_value_dec), taxable_amount_dec)
         taxable_amount_dec = max(Decimal("0.00"), quantize_money(taxable_amount_dec - points_discount_dec))
         if requested_status == "paid":
             cust.loyalty_points = max(0, int(cust.loyalty_points or 0) - points_redeemed)
@@ -5206,6 +5681,9 @@ def create_invoice(
         points_redeemed=points_redeemed,
         points_discount=points_discount,
         tip_amount=tip_amount,
+        membership_discount_percent=membership_discount_percent,
+        membership_discount_amount=membership_discount_amount,
+        membership_tier_snapshot=membership_tier_snapshot,
         tax_percent=tax_percent,
         cgst=cgst,
         sgst=sgst,
@@ -5441,14 +5919,47 @@ def create_invoice(
 
         # Credit customer visits & loyalty points (persisting original points_earned)
         if cust:
-            awarded_pts = _calculate_loyalty_earn_points(grand_total_dec)
+            active_mem = get_active_customer_membership(db, salon_id, cust.id)
+            points_mult = float(active_mem.points_multiplier or 1.0) if active_mem else 1.0
+            awarded_pts = calculate_salon_loyalty_earn_points(
+                db, salon_id, grand_total_dec, default_rate=LOYALTY_EARN_RATE, points_multiplier=points_mult
+            )
             invoice.points_earned = awarded_pts
             cust.total_visits = int(cust.total_visits or 0) + 1
             cust.visits_count = cust.total_visits
             cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + grand_total_dec))
             cust.total_spent = cust.total_spend
             cust.loyalty_points = int(cust.loyalty_points or 0) + awarded_pts
+            cust.loyalty_lifetime_points = int(cust.loyalty_lifetime_points or 0) + awarded_pts
+            cust.loyalty_stamps = int(cust.loyalty_stamps or 0) + 1
             cust.last_visit_date = datetime.utcnow().strftime("%Y-%m-%d")
+            ensure_customer_loyalty_card_number(db, cust)
+            if points_redeemed > 0:
+                record_loyalty_transaction(
+                    db,
+                    salon_id=salon_id,
+                    branch_id=effective_branch_id or "",
+                    customer=cust,
+                    txn_type="redeem",
+                    points_delta=-points_redeemed,
+                    invoice_id=invoice.id,
+                    description=f"Redeemed on invoice {inv_number}",
+                    performed_by_user_id=user.id if user else None,
+                    performed_by_name=user.name if user else "POS Checkout",
+                )
+            record_loyalty_transaction(
+                db,
+                salon_id=salon_id,
+                branch_id=effective_branch_id or "",
+                customer=cust,
+                txn_type="earn",
+                points_delta=awarded_pts,
+                stamps_delta=1,
+                invoice_id=invoice.id,
+                description=f"Earned on invoice {inv_number}",
+                performed_by_user_id=user.id if user else None,
+                performed_by_name=user.name if user else "POS Checkout",
+            )
 
         # Atomically deduct retail inventory and service consumable material, and log in inventory ledger
         for inv_item, qty in product_deductions:
@@ -5580,7 +6091,517 @@ def create_invoice(
                     )
         except Exception:
             pass
-    return invoice.to_dict()
+    inv_res = invoice.to_dict()
+    if cust is not None:
+        inv_res["customer"] = cust.to_dict()
+    return inv_res
+
+
+def _aggregate_invoice_inventory_needs(
+    db: Session,
+    salon_id: str,
+    items: List[Dict[str, Any]],
+) -> tuple[Dict[str, int], Dict[str, InventoryModel], Dict[str, str]]:
+    """Aggregates total product and service consumable inventory quantities required for an items list."""
+    needed: Dict[str, int] = {}
+    inv_cache: Dict[str, InventoryModel] = {}
+    reasons: Dict[str, str] = {}
+    for itm in items or []:
+        if not isinstance(itm, dict):
+            continue
+        qty = max(1, int(itm.get("quantity") or itm.get("qty") or 1))
+        itm_type = str(itm.get("type") or "service").strip().lower()
+        itm_id = str(itm.get("id") or itm.get("productId") or "").strip()
+        if itm_type == "product" and itm_id:
+            inv_obj = inv_cache.get(itm_id) or apply_for_update(
+                db.query(InventoryModel).filter(InventoryModel.id == itm_id, InventoryModel.salon_id == salon_id),
+                db,
+            ).first()
+            if inv_obj:
+                inv_cache[inv_obj.id] = inv_obj
+                needed[inv_obj.id] = needed.get(inv_obj.id, 0) + qty
+                reasons.setdefault(inv_obj.id, "retail_product")
+        elif itm_id:
+            srv = db.query(ServiceModel).filter(ServiceModel.id == itm_id, ServiceModel.salon_id == salon_id).first()
+            if srv and srv.material_item_id:
+                stock_obj = inv_cache.get(srv.material_item_id) or apply_for_update(
+                    db.query(InventoryModel).filter(InventoryModel.id == srv.material_item_id, InventoryModel.salon_id == salon_id),
+                    db,
+                ).first()
+                if stock_obj:
+                    inv_cache[stock_obj.id] = stock_obj
+                    needed[stock_obj.id] = needed.get(stock_obj.id, 0) + max(1, int(srv.material_quantity or 1)) * qty
+                    reasons.setdefault(stock_obj.id, f"consumable:{srv.name}")
+    return needed, inv_cache, reasons
+
+
+@router.put("/invoices/{invoice_id}", tags=["Invoices"])
+def edit_invoice(
+    invoice_id: str,
+    data: Dict[str, Any] = Body(...),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """
+    Edits an existing pending or paid invoice with atomic inventory, customer spend,
+    loyalty points, wallet tender, staff performance, shift drawer reconciliation,
+    and immutable edit history audit logging.
+    """
+    user, salon = context
+    salon_id = salon.id
+
+    invoice = apply_for_update(
+        db.query(InvoiceModel).filter(
+            InvoiceModel.id == invoice_id,
+            InvoiceModel.salon_id == salon_id,
+        ),
+        db,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    assert_record_branch_access(user, salon_id, invoice.branch_id, db)
+
+    inv_status = (invoice.status or "").strip().lower()
+    if inv_status in ("refunded", "partially_refunded"):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot edit a refunded or partially refunded invoice.",
+        )
+
+    staff_caller = None
+    if inv_status == "paid":
+        if not is_manager_or_admin(user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Salon Owners or Managers can edit a paid bill. Pending bills can be edited before settlement.",
+            )
+    else:
+        staff_caller = assert_billing_mode_allows_caller(user, salon, invoice.branch_id, db)
+        if staff_caller and not _is_invoice_owned_by_staff(invoice, staff_caller, user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access restricted: you can only edit your own bills.",
+            )
+
+    effective_branch_id = invoice.branch_id or ""
+    try:
+        old_items = json.loads(invoice.items_json) if invoice.items_json else []
+    except Exception:
+        old_items = []
+
+    raw_items = data.get("items") if "items" in data else old_items
+    if not isinstance(raw_items, list) or len(raw_items) == 0:
+        raise HTTPException(status_code=400, detail="Invoice must contain at least one valid service or product item.")
+
+    computed_subtotal_dec = Decimal("0.00")
+    normalized_items: List[Dict[str, Any]] = []
+    for itm in raw_items:
+        if not isinstance(itm, dict):
+            raise HTTPException(status_code=400, detail="Invalid line item format.")
+        try:
+            raw_qty = itm.get("quantity") if itm.get("quantity") is not None else itm.get("qty")
+            qty = int(raw_qty if raw_qty is not None else 1)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid item quantity.")
+        if qty <= 0:
+            raise HTTPException(status_code=400, detail="Item quantity must be at least 1.")
+
+        item_type = str(itm.get("type") or "service").strip().lower()
+        item_id = str(itm.get("id") or itm.get("productId") or "").strip()
+        item_name = str(itm.get("name") or "").strip()
+
+        if item_type == "product":
+            if not item_id:
+                raise HTTPException(status_code=400, detail="Product item must include a valid inventory ID.")
+            inv_item = db.query(InventoryModel).filter(
+                InventoryModel.id == item_id,
+                InventoryModel.salon_id == salon_id,
+            ).first()
+            if not inv_item:
+                raise HTTPException(status_code=404, detail=f"Inventory product '{item_id}' not found in this salon.")
+            unit_price_dec = quantize_money(to_decimal(inv_item.retail_price or inv_item.selling_price, "0.00"))
+            norm_itm = dict(itm)
+            norm_itm["id"] = inv_item.id
+            norm_itm["name"] = inv_item.name
+            norm_itm["type"] = "product"
+            norm_itm["quantity"] = qty
+            norm_itm["price"] = float(unit_price_dec)
+            normalized_items.append(norm_itm)
+        else:
+            srv = None
+            if item_id:
+                srv = db.query(ServiceModel).filter(ServiceModel.id == item_id, ServiceModel.salon_id == salon_id).first()
+            if not srv and item_name:
+                srv = db.query(ServiceModel).filter(
+                    func.lower(func.trim(ServiceModel.name)) == item_name.lower(),
+                    ServiceModel.salon_id == salon_id,
+                ).first()
+            if srv:
+                srv_price = srv.get_branch_prices().get(effective_branch_id, srv.price) if effective_branch_id else srv.price
+                unit_price_dec = quantize_money(to_decimal(srv_price, "0.00"))
+                norm_itm = dict(itm)
+                norm_itm["id"] = srv.id
+                norm_itm["name"] = srv.name
+                norm_itm["type"] = "service"
+                norm_itm["quantity"] = qty
+                norm_itm["price"] = float(unit_price_dec)
+                normalized_items.append(norm_itm)
+            elif item_type == "membership" or item_name:
+                unit_price_dec = quantize_money(to_decimal(itm.get("price") or itm.get("unitPrice"), "0.00"))
+                if unit_price_dec < Decimal("0.00"):
+                    raise HTTPException(status_code=400, detail="Custom item price cannot be negative.")
+                norm_itm = dict(itm)
+                norm_itm["quantity"] = qty
+                norm_itm["price"] = float(unit_price_dec)
+                normalized_items.append(norm_itm)
+            else:
+                raise HTTPException(status_code=404, detail=f"Service '{item_id or item_name}' not found in catalog.")
+
+        computed_subtotal_dec = quantize_money(computed_subtotal_dec + (unit_price_dec * Decimal(qty)))
+
+    if staff_caller:
+        for norm_itm in normalized_items:
+            itm_sid = str(norm_itm.get("staffId") or "").strip()
+            itm_sname = str(norm_itm.get("staffName") or "").strip().lower()
+            if itm_sid and itm_sid != staff_caller.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Staff self-billing can only attribute items to yourself.")
+            if itm_sname and itm_sname != (staff_caller.name or "").strip().lower():
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Staff self-billing can only attribute items to yourself.")
+            norm_itm["staffId"] = staff_caller.id
+            norm_itm["staffName"] = staff_caller.name
+
+    old_subtotal_dec = quantize_money(to_decimal(invoice.subtotal, "0.00"))
+    old_grand_total_dec = quantize_money(to_decimal(invoice.grand_total, "0.00"))
+    old_points_redeemed = int(invoice.points_redeemed or 0)
+    old_points_earned = int(invoice.points_earned or 0)
+    old_payment_method = str(invoice.payment_method or "CASH").upper()
+    old_tenders = _get_invoice_tender_breakdown(invoice)
+
+    # Compute discount
+    has_pct = "discountPercent" in data
+    has_amt = "discountAmount" in data or "discount" in data
+    if has_pct or has_amt:
+        disc_pct_dec = to_decimal(data.get("discountPercent"), "0.00")
+        raw_d = data.get("discountAmount") if data.get("discountAmount") is not None else data.get("discount")
+        disc_amt_dec = quantize_money(to_decimal(raw_d, "0.00"))
+    else:
+        disc_pct_dec = to_decimal(invoice.discount_percent, "0.00")
+        disc_amt_dec = quantize_money(to_decimal(invoice.discount_amount, "0.00"))
+
+    if disc_pct_dec < Decimal("0.00") or disc_amt_dec < Decimal("0.00"):
+        raise HTTPException(status_code=400, detail="Discount cannot be negative.")
+    if disc_pct_dec > Decimal("100.00"):
+        raise HTTPException(status_code=400, detail="Discount percentage cannot exceed 100%.")
+    if disc_pct_dec > Decimal("0.00"):
+        disc_amt_dec = quantize_money((computed_subtotal_dec * disc_pct_dec) / Decimal("100.00"))
+    if disc_amt_dec > computed_subtotal_dec:
+        raise HTTPException(status_code=400, detail="Discount amount cannot exceed invoice subtotal.")
+    taxable_amount_dec = max(Decimal("0.00"), quantize_money(computed_subtotal_dec - disc_amt_dec))
+
+    cust = None
+    if invoice.customer_id and invoice.customer_id != "cst_walkin":
+        cust = apply_for_update(
+            db.query(CustomerModel).filter(CustomerModel.id == invoice.customer_id, CustomerModel.salon_id == salon_id),
+            db,
+        ).first()
+
+    # Loyalty points redemption on edit
+    loy_cfg_row = get_loyalty_config_row(db, salon_id)
+    point_value_dec = (
+        to_decimal(loy_cfg_row.point_value_inr, "1.00")
+        if (loy_cfg_row and loy_cfg_row.point_value_inr and float(loy_cfg_row.point_value_inr) > 0)
+        else Decimal("1.00")
+    )
+    if "loyaltyPointsRedeemed" in data or "pointsRedeemed" in data:
+        try:
+            req_redeem = int(data.get("loyaltyPointsRedeemed") if data.get("loyaltyPointsRedeemed") is not None else data.get("pointsRedeemed"))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid loyalty points value.")
+        if req_redeem < 0:
+            raise HTTPException(status_code=400, detail="Loyalty points redeemed cannot be negative.")
+    else:
+        req_redeem = old_points_redeemed
+
+    new_points_redeemed = 0
+    new_points_discount_dec = Decimal("0.00")
+    if req_redeem > 0 and cust:
+        avail_pts = int(cust.loyalty_points or 0) + (old_points_redeemed if inv_status == "paid" else 0)
+        actual_redeem = min(req_redeem, avail_pts)
+        max_pts_for_taxable = int((taxable_amount_dec / point_value_dec)) if point_value_dec > Decimal("0") else actual_redeem
+        new_points_redeemed = min(actual_redeem, max_pts_for_taxable)
+        new_points_discount_dec = min(quantize_money(Decimal(new_points_redeemed) * point_value_dec), taxable_amount_dec)
+        taxable_amount_dec = max(Decimal("0.00"), quantize_money(taxable_amount_dec - new_points_discount_dec))
+
+    tip_dec = quantize_money(to_decimal(data.get("tipAmount") if "tipAmount" in data else invoice.tip_amount, "0.00"))
+    if tip_dec < Decimal("0.00"):
+        raise HTTPException(status_code=400, detail="Tip amount cannot be negative.")
+    new_grand_total_dec = quantize_money(taxable_amount_dec + tip_dec)
+
+    raw_method = str(data.get("paymentMethod") if "paymentMethod" in data else invoice.payment_method or "CASH").upper()
+    if "SPLIT" in raw_method:
+        new_pm = "SPLIT"
+    elif "CASH" in raw_method:
+        new_pm = "CASH"
+    elif "UPI" in raw_method:
+        new_pm = "UPI"
+    elif "WALLET" in raw_method:
+        new_pm = "WALLET"
+    else:
+        new_pm = raw_method
+
+    try:
+        existing_bd = json.loads(invoice.payment_breakdown_json) if invoice.payment_breakdown_json else {}
+    except Exception:
+        existing_bd = {}
+    split_bd = data.get("paymentBreakdown") or data.get("splitDetails") or existing_bd or {}
+
+    if inv_status == "paid":
+        # Validate inventory deltas first
+        old_needs, inv_cache_old, old_reasons = _aggregate_invoice_inventory_needs(db, salon_id, old_items)
+        new_needs, inv_cache_new, new_reasons = _aggregate_invoice_inventory_needs(db, salon_id, normalized_items)
+        all_inv_ids = set(old_needs.keys()) | set(new_needs.keys())
+        combined_cache = {**inv_cache_old, **inv_cache_new}
+
+        for iid in all_inv_ids:
+            delta_needed = new_needs.get(iid, 0) - old_needs.get(iid, 0)
+            if delta_needed > 0:
+                inv_obj = combined_cache[iid]
+                if int(inv_obj.current_stock or 0) < delta_needed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Insufficient stock for '{inv_obj.name}'. Available: {int(inv_obj.current_stock or 0)}, extra needed: {delta_needed}.",
+                    )
+
+        # Validate payment method / wallet delta
+        new_wallet_dec = Decimal("0.00")
+        new_amt_rec = float(new_grand_total_dec)
+        new_change = 0.0
+        if new_pm == "SPLIT":
+            c_p = quantize_money(to_decimal(split_bd.get("cash"), "0.00"))
+            u_p = quantize_money(to_decimal(split_bd.get("upi"), "0.00"))
+            cd_p = quantize_money(to_decimal(split_bd.get("card"), "0.00"))
+            w_p = quantize_money(to_decimal(split_bd.get("wallet"), "0.00"))
+            if any(p < Decimal("0.00") for p in (c_p, u_p, cd_p, w_p)):
+                raise HTTPException(status_code=400, detail="Split payment amounts cannot be negative.")
+            s_sum = quantize_money(c_p + u_p + cd_p + w_p)
+            if s_sum < new_grand_total_dec:
+                raise HTTPException(status_code=400, detail=f"Split payment total (₹{float(s_sum):,.2f}) is less than new grand total (₹{float(new_grand_total_dec):,.2f}).")
+            new_wallet_dec = w_p
+            new_amt_rec = float(s_sum)
+            new_change = max(0.0, float(quantize_money(s_sum - new_grand_total_dec)))
+        elif new_pm == "WALLET":
+            if not cust:
+                raise HTTPException(status_code=400, detail="Wallet payment requires a registered salon customer.")
+            new_wallet_dec = new_grand_total_dec
+        elif new_pm == "CASH":
+            if "amountReceived" in data and data.get("amountReceived") is not None:
+                rec_d = quantize_money(to_decimal(data.get("amountReceived"), "0.00"))
+                if rec_d < new_grand_total_dec:
+                    raise HTTPException(status_code=400, detail="Cash amount received cannot be less than new grand total.")
+                new_amt_rec = float(rec_d)
+                new_change = float(quantize_money(rec_d - new_grand_total_dec))
+
+        wallet_delta = quantize_money(new_wallet_dec - old_tenders["wallet"])
+        if wallet_delta != Decimal("0.00"):
+            if not cust:
+                raise HTTPException(status_code=400, detail="Customer account required for wallet adjustment.")
+            bal_before = quantize_money(to_decimal(cust.wallet_balance, "0.00"))
+            if wallet_delta > Decimal("0.00"):
+                if bal_before < wallet_delta:
+                    raise HTTPException(status_code=400, detail=f"Insufficient customer wallet balance for edit (available ₹{float(bal_before):,.2f}).")
+                cust.wallet_balance = float(quantize_money(bal_before - wallet_delta))
+                db.add(WalletTransactionModel(
+                    salon_id=salon_id,
+                    customer_id=cust.id,
+                    invoice_id=invoice.id,
+                    txn_type="debit",
+                    amount=float(wallet_delta),
+                    balance_before=float(bal_before),
+                    balance_after=float(cust.wallet_balance),
+                    idempotency_key=f"inv_edit:{invoice.id}:{uuid.uuid4().hex[:8]}",
+                    performed_by_user_id=user.id,
+                    performed_by_name=user.name,
+                    notes=f"Bill edit debit on {invoice.invoice_number}",
+                ))
+            else:
+                credit_amt = abs(wallet_delta)
+                cust.wallet_balance = float(quantize_money(bal_before + credit_amt))
+                db.add(WalletTransactionModel(
+                    salon_id=salon_id,
+                    customer_id=cust.id,
+                    invoice_id=invoice.id,
+                    txn_type="refund_credit",
+                    amount=float(credit_amt),
+                    balance_before=float(bal_before),
+                    balance_after=float(cust.wallet_balance),
+                    idempotency_key=f"inv_edit:{invoice.id}:{uuid.uuid4().hex[:8]}",
+                    performed_by_user_id=user.id,
+                    performed_by_name=user.name,
+                    notes=f"Bill edit wallet credit on {invoice.invoice_number}",
+                ))
+
+        # Apply inventory stock deltas
+        for iid in all_inv_ids:
+            delta_needed = new_needs.get(iid, 0) - old_needs.get(iid, 0)
+            if delta_needed == 0:
+                continue
+            inv_obj = combined_cache[iid]
+            prev_stock = int(inv_obj.current_stock or 0)
+            inv_obj.current_stock = max(0, prev_stock - delta_needed)
+            db.add(InventoryLedgerModel(
+                salon_id=salon_id,
+                item_id=inv_obj.id,
+                item_name=inv_obj.name,
+                change_qty=-delta_needed,
+                previous_stock=prev_stock,
+                new_stock=inv_obj.current_stock,
+                reason=f"bill_edit_{invoice.invoice_number}",
+                performed_by=user.name,
+            ))
+
+        # Reverse old staff performance BEFORE mutating invoice fields
+        reverse_staff_performance_for_invoice(db, salon_id, invoice, old_items)
+
+        # Update customer spend & loyalty points
+        if cust:
+            spend_delta = quantize_money(new_grand_total_dec - old_grand_total_dec)
+            cust.total_spend = max(0.0, float(quantize_money(to_decimal(cust.total_spend, "0.00") + spend_delta)))
+            cust.total_spent = cust.total_spend
+            active_mem = get_active_customer_membership(db, salon_id, cust.id)
+            points_mult = float(active_mem.points_multiplier or 1.0) if active_mem else 1.0
+            new_points_earned = calculate_salon_loyalty_earn_points(
+                db, salon_id, new_grand_total_dec, default_rate=LOYALTY_EARN_RATE, points_multiplier=points_mult
+            )
+            pts_net_delta = (old_points_redeemed - new_points_redeemed) + (new_points_earned - old_points_earned)
+            cust.loyalty_points = max(0, int(cust.loyalty_points or 0) + pts_net_delta)
+            cust.loyalty_lifetime_points = max(0, int(cust.loyalty_lifetime_points or 0) + (new_points_earned - old_points_earned))
+            invoice.points_earned = new_points_earned
+            if pts_net_delta != 0:
+                record_loyalty_transaction(
+                    db,
+                    salon_id=salon_id,
+                    branch_id=invoice.branch_id or "",
+                    customer=cust,
+                    txn_type="edit_adjustment",
+                    points_delta=pts_net_delta,
+                    invoice_id=invoice.id,
+                    description=f"Bill edit loyalty adjustment ({invoice.invoice_number})",
+                    performed_by_user_id=user.id,
+                    performed_by_name=user.name,
+                )
+
+        invoice.amount_received = new_amt_rec
+        invoice.change_given = new_change
+    else:
+        # Pending bill: update breakdown & optional customer display info
+        if "customerName" in data and str(data["customerName"] or "").strip():
+            invoice.customer_name = str(data["customerName"]).strip()
+        if "customerPhone" in data:
+            invoice.customer_phone = str(data["customerPhone"] or "").strip()
+
+    # Update top-level staff attribution
+    top_staff_id = str(data.get("staffId") if "staffId" in data else (invoice.staff_id or "")).strip()
+    top_staff_name = str(data.get("staffName") if "staffName" in data else (invoice.staff_name or "")).strip()
+    first_with_staff = next((itm for itm in normalized_items if itm.get("staffId") or itm.get("staffName")), None)
+    if first_with_staff:
+        top_staff_id = str(first_with_staff.get("staffId") or top_staff_id)
+        top_staff_name = str(first_with_staff.get("staffName") or top_staff_name)
+
+    edit_reason = str(data.get("reason") or data.get("editReason") or "Bill updated").strip()
+    try:
+        hist = json.loads(invoice.edit_history_json) if invoice.edit_history_json else []
+        if not isinstance(hist, list):
+            hist = []
+    except Exception:
+        hist = []
+
+    now_utc = datetime.utcnow()
+    hist.append({
+        "editedAt": now_utc.isoformat(),
+        "editedByUserId": user.id,
+        "editedByName": user.name,
+        "reason": edit_reason,
+        "previousSubtotal": float(old_subtotal_dec),
+        "newSubtotal": float(computed_subtotal_dec),
+        "previousGrandTotal": float(old_grand_total_dec),
+        "newGrandTotal": float(new_grand_total_dec),
+        "previousPaymentMethod": old_payment_method,
+        "newPaymentMethod": new_pm,
+        "previousItemsCount": len(old_items),
+        "newItemsCount": len(normalized_items),
+    })
+
+    invoice.items_json = json.dumps(normalized_items)
+    invoice.subtotal = float(computed_subtotal_dec)
+    invoice.discount_percent = float(disc_pct_dec)
+    invoice.discount_amount = float(disc_amt_dec)
+    invoice.points_redeemed = new_points_redeemed
+    invoice.points_discount = float(new_points_discount_dec)
+    invoice.tip_amount = float(tip_dec)
+    invoice.grand_total = float(new_grand_total_dec)
+    invoice.payment_method = new_pm
+    invoice.payment_breakdown_json = json.dumps(split_bd if new_pm == "SPLIT" else {})
+    invoice.staff_id = top_staff_id
+    invoice.staff_name = top_staff_name
+    if "notes" in data:
+        invoice.notes = str(data["notes"] or "").strip()
+    if "transactionReference" in data and str(data["transactionReference"] or "").strip():
+        invoice.payment_reference = str(data["transactionReference"]).strip()
+    invoice.edited_at = now_utc
+    invoice.edited_by_user_id = user.id
+    invoice.edited_by_name = user.name
+    invoice.edit_history_json = json.dumps(hist)
+
+    if inv_status == "paid":
+        # Credit new staff performance
+        update_staff_performance_for_invoice(db, salon_id, invoice, normalized_items)
+
+        # Update latest PaymentModel record
+        payment_row = (
+            db.query(PaymentModel)
+            .filter(PaymentModel.invoice_id == invoice.id, PaymentModel.salon_id == salon_id)
+            .order_by(PaymentModel.created_at.desc())
+            .first()
+        )
+        if payment_row:
+            payment_row.amount = float(new_grand_total_dec)
+            payment_row.method = new_pm
+            payment_row.amount_received = float(invoice.amount_received or 0.0)
+            payment_row.change_given = float(invoice.change_given or 0.0)
+            payment_row.notes = f"Edited by {user.name}: {edit_reason}"
+
+        # Reconcile open cash register shift if applicable
+        shift_q = db.query(CashRegisterShiftModel).filter(
+            CashRegisterShiftModel.salon_id == salon_id,
+            CashRegisterShiftModel.status == "open",
+        )
+        if invoice.branch_id:
+            shift_q = shift_q.filter(CashRegisterShiftModel.branch_id == invoice.branch_id)
+        active_shift = shift_q.order_by(CashRegisterShiftModel.opened_at.desc()).first()
+        if active_shift and invoice.paid_at and active_shift.opened_at and invoice.paid_at >= active_shift.opened_at:
+            _recalculate_shift_totals(db, active_shift)
+    else:
+        pending_pay = (
+            db.query(PaymentModel)
+            .filter(PaymentModel.invoice_id == invoice.id, PaymentModel.salon_id == salon_id, PaymentModel.status == "pending")
+            .order_by(PaymentModel.created_at.desc())
+            .first()
+        )
+        if pending_pay:
+            pending_pay.amount = float(new_grand_total_dec)
+            pending_pay.method = new_pm
+
+    db.commit()
+    db.refresh(invoice)
+    if cust:
+        db.refresh(cust)
+    return {
+        "success": True,
+        "message": f"Invoice {invoice.invoice_number} updated successfully.",
+        "invoice": invoice.to_dict(),
+        "customer": cust.to_dict() if cust else None,
+    }
 
 
 @router.post("/invoices/{invoice_id}/refund", tags=["Invoices"])
@@ -5852,6 +6873,18 @@ def refund_invoice(
                 cust.visits_count = cust.total_visits
                 if invoice.points_redeemed:
                     cust.loyalty_points = int(cust.loyalty_points or 0) + int(invoice.points_redeemed)
+                    record_loyalty_transaction(
+                        db,
+                        salon_id=salon.id,
+                        branch_id=invoice.branch_id or "",
+                        customer=cust,
+                        txn_type="refund_reversal",
+                        points_delta=int(invoice.points_redeemed),
+                        invoice_id=invoice.id,
+                        description=f"Returned redeemed points from refunded invoice {invoice.invoice_number}",
+                        performed_by_user_id=user.id if user else None,
+                        performed_by_name=user.name if user else "Salon Manager",
+                    )
             cust.total_spend = max(0.0, float(quantize_money(to_decimal(cust.total_spend, "0.00") - refund_amount_dec)))
             cust.total_spent = cust.total_spend
 
@@ -5871,6 +6904,19 @@ def refund_invoice(
                 pts_to_reverse = max(0, min(total_earned_pts - prior_pts_reversed, target_pts_reversed - prior_pts_reversed))
                 cust.loyalty_points = max(0, int(cust.loyalty_points or 0) - pts_to_reverse)
                 invoice.points_reversed = prior_pts_reversed + pts_to_reverse
+                if pts_to_reverse > 0:
+                    record_loyalty_transaction(
+                        db,
+                        salon_id=salon.id,
+                        branch_id=invoice.branch_id or "",
+                        customer=cust,
+                        txn_type="refund_reversal",
+                        points_delta=-pts_to_reverse,
+                        invoice_id=invoice.id,
+                        description=f"Reversed earned points ({new_status}) on invoice {invoice.invoice_number}",
+                        performed_by_user_id=user.id if user else None,
+                        performed_by_name=user.name if user else "Salon Manager",
+                    )
 
             if wallet_refund_dec > Decimal("0.00"):
                 bal_before = quantize_money(to_decimal(cust.wallet_balance, "0.00"))
@@ -6591,15 +7637,44 @@ def create_followup(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
     raw_status = str(data.get("status") or "pending").strip().lower()
     norm_status = "sent" if raw_status in ("sent", "delivered") else "pending"
+    eff_branch = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
+    )
+    linked_st = (
+        resolve_linked_staff_record(db, user, salon.id, branch_id=eff_branch)
+        if is_staff_user(user)
+        else None
+    )
+    flw_cust = None
+    req_flw_cid = str(data.get("customerId") or "").strip()
+    if req_flw_cid and not req_flw_cid.startswith("tmp_") and req_flw_cid != "cst_walkin":
+        flw_cust = db.query(CustomerModel).filter(
+            CustomerModel.id == req_flw_cid,
+            CustomerModel.salon_id == salon.id,
+        ).first()
+    if flw_cust is None:
+        flw_cust = _upsert_salon_customer(
+            db,
+            salon_id=salon.id,
+            branch_id=eff_branch,
+            name=data.get("customerName"),
+            phone=data.get("customerPhone"),
+            tags=["Follow-Up"],
+            assigned_staff_id=linked_st.id if linked_st else "",
+            preferred_staff=linked_st.name if linked_st else "",
+            caller=user,
+            linked_staff=linked_st,
+            allow_create_without_phone=False,
+        )
     flw = FollowUpModel(
         id=f"flw_{uuid.uuid4().hex[:12]}",
         salon_id=salon.id,
-        customer_id=data.get("customerId", ""),
-        customer_name=data.get("customerName", "Valued Client"),
-        customer_phone=data.get("customerPhone", ""),
+        customer_id=flw_cust.id if flw_cust else req_flw_cid,
+        customer_name=str(data.get("customerName") or (flw_cust.name if flw_cust else "Valued Client")).strip(),
+        customer_phone=str(data.get("customerPhone") or (flw_cust.phone if flw_cust else "")).strip(),
         service_name=data.get("serviceName") or data.get("serviceTrigger") or "Service",
         trigger_reason=data.get("triggerReason") or data.get("serviceTrigger") or "Rebooking Check-In",
         suggested_message=data.get("suggestedMessage", ""),
@@ -6706,7 +7781,29 @@ def create_feedback(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
-    _, salon = context
+    user, salon = context
+    eff_branch = resolve_write_branch_id(
+        user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
+    )
+    linked_st = (
+        resolve_linked_staff_record(db, user, salon.id, branch_id=eff_branch)
+        if is_staff_user(user)
+        else None
+    )
+    _upsert_salon_customer(
+        db,
+        salon_id=salon.id,
+        branch_id=eff_branch,
+        name=data.get("customerName"),
+        phone=data.get("customerPhone"),
+        preferred_staff=data.get("staffName"),
+        last_service=data.get("serviceName"),
+        assigned_staff_id=linked_st.id if linked_st else "",
+        tags=["Feedback Client"],
+        caller=user,
+        linked_staff=linked_st,
+        allow_create_without_phone=False,
+    )
     tags = data.get("tags") or data.get("improvementTags") or ["Service Experience"]
     rating_val = int(data.get("rating") or data.get("serviceRating") or 5)
     fb = FeedbackModel(
@@ -8880,40 +9977,22 @@ def create_public_booking(
         branch_id=public_branch_id,
     )
 
-    # Upsert customer within this salon (skip CRM creation when contact belongs to salon staff/team)
-    customer = db.query(CustomerModel).filter(
-        CustomerModel.salon_id == salon.id,
-        CustomerModel.phone.ilike(f"%{digits[-10:]}%")
-    ).first()
-    if customer:
-        if public_branch_id and not (customer.branch_id or "").strip():
-            customer.branch_id = public_branch_id
-        stored_customer_id = customer.id
-    elif is_team_member_contact(
+    # Upsert customer within this salon using canonical phone match (skip team/staff contacts)
+    customer = _upsert_salon_customer(
         db,
-        salon.id,
+        salon_id=salon.id,
+        branch_id=public_branch_id or "",
         name=customer_name,
         phone=customer_phone,
         email=data.get("customerEmail"),
-    ):
-        stored_customer_id = "cst_walkin"
-    else:
-        customer = CustomerModel(
-            id=f"cst_{uuid.uuid4().hex[:12]}",
-            salon_id=salon.id,
-            branch_id=public_branch_id or "",
-            name=customer_name,
-            phone=customer_phone,
-            email=str(data.get("customerEmail") or ""),
-            notes=str(data.get("notes") or ""),
-            preferred_staff=staff_name_val,
-            loyalty_points=50,
-            last_visit_date=date_val,
-            tags_json=json.dumps(["Online Booking"]),
-        )
-        db.add(customer)
-        db.flush()
-        stored_customer_id = customer.id
+        notes=data.get("notes"),
+        preferred_staff=staff_name_val,
+        last_visit_date=date_val,
+        last_service=service_names,
+        tags=["Online Booking"],
+        allow_create_without_phone=False,
+    )
+    stored_customer_id = customer.id if customer else "cst_walkin"
 
     apt = AppointmentModel(
         id=f"apt_{uuid.uuid4().hex[:12]}",
@@ -8944,6 +10023,7 @@ def create_public_booking(
         "success": True,
         "bookingCode": f"RX-{apt.id[-6:].upper()}",
         "appointment": apt.to_dict(),
+        **({"customer": customer.to_dict()} if customer is not None else {}),
         "salon": _serialize_public_salon(salon),
     }
 
@@ -9009,45 +10089,23 @@ def submit_public_consultation(
         summary_parts.append(f"Stylist Signature: {data.get('stylistSignature')}")
     consultation_summary = "\n".join(summary_parts)
 
-    # Upsert Customer profile so CRM immediately holds the consultation card
-    cust = None
-    if len(digits) >= 10:
-        tail = digits[-10:]
-        for c in db.query(CustomerModel).filter(CustomerModel.salon_id == salon.id).all():
-            c_digits = "".join(filter(str.isdigit, c.phone or ""))
-            if c_digits.endswith(tail):
-                cust = c
-                break
-
-    if cust:
-        if public_branch_id and not (cust.branch_id or "").strip():
-            cust.branch_id = public_branch_id
-        existing_notes = (cust.notes or "").strip()
-        cust.notes = f"{consultation_summary}\n---\n{existing_notes}" if existing_notes else consultation_summary
-        if email and not cust.email:
-            cust.email = email
-        stored_consult_customer_id = cust.id
-    elif is_team_member_contact(
+    # Upsert Customer profile using canonical phone match so CRM holds the consultation card without duplicates
+    cust = _upsert_salon_customer(
         db,
-        salon.id,
+        salon_id=salon.id,
+        branch_id=public_branch_id or "",
         name=client_name,
         phone=contact,
         email=email,
-    ):
-        stored_consult_customer_id = "cst_walkin"
-    else:
-        cust = CustomerModel(
-            id=f"cst_{uuid.uuid4().hex[:12]}",
-            salon_id=salon.id,
-            branch_id=public_branch_id or "",
-            name=client_name,
-            phone=contact,
-            email=email,
-            notes=consultation_summary,
-        )
-        db.add(cust)
-        db.flush()
-        stored_consult_customer_id = cust.id
+        notes=consultation_summary,
+        preferred_staff=stylist_name,
+        last_visit_date=date_val,
+        last_service="Hair & Scalp Consultation",
+        tags=["Consultation"],
+        allow_create_without_phone=False,
+        append_consultation_notes=True,
+    )
+    stored_consult_customer_id = cust.id if cust else "cst_walkin"
 
     staff_id_val, stylist_name = _check_and_assign_appointment_slot(
         db,
@@ -9110,6 +10168,17 @@ def submit_public_feedback(
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found.")
 
+    fb_cust = _upsert_salon_customer(
+        db,
+        salon_id=salon.id,
+        branch_id="",
+        name=data.get("customerName"),
+        phone=data.get("customerPhone"),
+        preferred_staff=data.get("staffName"),
+        last_service=data.get("serviceName"),
+        tags=["Feedback Client"],
+        allow_create_without_phone=False,
+    )
     rating_val = max(1, min(5, int(data.get("rating") or data.get("serviceRating") or 5)))
     tags = data.get("tags") or data.get("improvementTags") or []
     fb = FeedbackModel(
@@ -9128,7 +10197,10 @@ def submit_public_feedback(
     salon.review_count = int(salon.review_count or 0) + 1
     db.commit()
     db.refresh(fb)
-    return {"success": True, "feedback": fb.to_dict()}
+    res_fb: Dict[str, Any] = {"success": True, "feedback": fb.to_dict()}
+    if fb_cust is not None:
+        res_fb["customer"] = fb_cust.to_dict()
+    return res_fb
 
 
 # ============================================================================

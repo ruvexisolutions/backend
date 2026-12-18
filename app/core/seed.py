@@ -17,8 +17,6 @@ from .models import (
 
 from .security import hash_password
 
-DEFAULT_SALON_ID = "sln_Ruvexi_flagship"
-
 def _seed_password_hash() -> str:
     import os, secrets
     pw = os.getenv("SEED_DEFAULT_PASSWORD", "").strip()
@@ -250,9 +248,21 @@ def wipe_all_data(db: Session) -> dict:
         ExpenseModel,
         InventoryLedgerModel,
         PaymentModel,
+        MembershipPlanModel,
+        CustomerMembershipModel,
+        LoyaltyConfigModel,
+        LoyaltyTransactionModel,
+        StaffAttendanceLogModel,
+        StaffPayoutModel,
     )
     counts = {}
     models_in_order = [
+        ("staff_payouts", StaffPayoutModel),
+        ("staff_attendance_logs", StaffAttendanceLogModel),
+        ("loyalty_transactions", LoyaltyTransactionModel),
+        ("loyalty_configs", LoyaltyConfigModel),
+        ("customer_memberships", CustomerMembershipModel),
+        ("membership_plans", MembershipPlanModel),
         ("appointments", AppointmentModel),
         ("invoices", InvoiceModel),
         ("payments", PaymentModel),

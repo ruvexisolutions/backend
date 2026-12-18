@@ -295,7 +295,7 @@ class WhatsAppCloudService:
                 "success": True,
                 "is_live": False,
                 "verified_name": "Ruvexi Verified Atelier",
-                "display_phone_number": "+91 98450 11223",
+                "display_phone_number": "+91 00000 00000",
                 "quality_rating": "GREEN",
                 "status": "connected",
                 "message": "Validated in sandbox mode",
