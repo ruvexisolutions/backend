@@ -24,7 +24,7 @@ class SalonModel(Base):
     slug = Column(String(128), unique=True, index=True)
     branch = Column(String(128), default="Main Branch")
     city = Column(String(128), default="")
-    currency = Column(String(10), default="â‚¹")
+    currency = Column(String(10), default="₹")
     chairs = Column(Integer, default=8)
     category = Column(String(128), default="Luxury Hair Studio & Aesthetic Spa")
     logo_url = Column(Text, default="/logo.png")

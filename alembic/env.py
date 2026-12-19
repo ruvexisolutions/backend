@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 
 # Ensure backend/ is on sys.path
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -47,6 +47,21 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _ensure_wide_alembic_version_table(connection) -> None:
+    """Widens PostgreSQL alembic_version.version_num from VARCHAR(32) to VARCHAR(128)."""
+    if connection.dialect.name != "postgresql":
+        return
+    connection.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS alembic_version ("
+            "version_num VARCHAR(128) NOT NULL PRIMARY KEY)"
+        )
+    )
+    connection.execute(
+        text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
+    )
+
+
 def run_migrations_online() -> None:
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
@@ -55,6 +70,9 @@ def run_migrations_online() -> None:
     )
     with connectable.connect() as connection:
         is_sqlite = connection.dialect.name == "sqlite"
+        if not is_sqlite:
+            with connection.begin():
+                _ensure_wide_alembic_version_table(connection)
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

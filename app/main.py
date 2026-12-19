@@ -243,7 +243,7 @@ def ensure_schema_compatibility():
         # Customers loyalty_card_number, stamps & membership columns
         if "customers" in tables:
             c_cols2 = [c["name"] for c in inspector.get_columns("customers")]
-            dt_type = "TIMESTAMPTZ" if is_postgres else "DATETIME"
+            dt_type = "TIMESTAMP" if is_postgres else "DATETIME"
             with engine.begin() as conn:
                 for col_name, col_type in [
                     ("loyalty_card_number", "VARCHAR(32)"),
@@ -277,7 +277,7 @@ def ensure_schema_compatibility():
         # Invoices membership snapshot & bill-editing audit columns
         if "invoices" in tables:
             i_cols2 = [c["name"] for c in inspector.get_columns("invoices")]
-            dt_type = "TIMESTAMPTZ" if is_postgres else "DATETIME"
+            dt_type = "TIMESTAMP" if is_postgres else "DATETIME"
             with engine.begin() as conn:
                 for col_name, col_type in [
                     ("membership_discount_percent", "FLOAT DEFAULT 0.0"),

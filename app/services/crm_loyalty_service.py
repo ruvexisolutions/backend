@@ -57,11 +57,14 @@ def ensure_customer_loyalty_card_number(
             if commit:
                 db.flush()
             return candidate
-    fallback = f"RVX-{secrets.token_hex(4).upper()}"
-    customer.loyalty_card_number = fallback
-    if commit:
-        db.flush()
-    return fallback
+    for _ in range(10):
+        fallback = f"RVX-{secrets.token_hex(6).upper()}"
+        if not db.query(CustomerModel.id).filter(CustomerModel.loyalty_card_number == fallback).first():
+            customer.loyalty_card_number = fallback
+            if commit:
+                db.flush()
+            return fallback
+    raise RuntimeError("Unable to generate a unique loyalty card number.")
 
 
 def get_loyalty_config_row(db: Session, salon_id: str) -> Optional[LoyaltyConfigModel]:
@@ -99,11 +102,25 @@ def get_active_customer_membership(
         .order_by(CustomerMembershipModel.created_at.desc())
         .all()
     )
+    expired_any = False
     for row in rows:
-        if row.expires_at and row.expires_at < cur_now:
+        exp = row.expires_at
+        if exp is not None and exp.tzinfo is not None:
+            exp = exp.replace(tzinfo=None)
+        if exp and exp < cur_now:
             row.status = "expired"
+            expired_any = True
             continue
         return row
+    if expired_any:
+        cust = db.query(CustomerModel).filter(
+            CustomerModel.id == customer_id,
+            CustomerModel.salon_id == salon_id,
+        ).first()
+        if cust:
+            cust.vip_tier = "Standard"
+            cust.membership_plan_id = ""
+            cust.membership_expires_at = None
     return None
 
 

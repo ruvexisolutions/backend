@@ -2,16 +2,20 @@
 
 from datetime import datetime, timedelta
 import json
+import math
 from typing import Any, Dict, List, Optional
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.router import (
     _apply_invoice_settlement_to_shift,
     _build_staff_customer_ownership_sets,
     _is_customer_owned_by_staff,
+    _resolve_upi,
+    apply_for_update,
     assert_billing_mode_allows_caller,
     assert_record_branch_access,
     filter_branch_scoped_records,
@@ -21,11 +25,13 @@ from app.api.v1.router import (
     require_operational_manager,
     require_trial_or_active_subscription,
     resolve_authorized_branch_id,
+    resolve_user_branch_id,
     resolve_write_branch_id,
     to_decimal,
 )
 from app.core.database import get_db
 from app.core.models import (
+    BranchModel,
     CustomerMembershipModel,
     CustomerModel,
     InvoiceModel,
@@ -33,6 +39,7 @@ from app.core.models import (
     PaymentModel,
     SalonModel,
     UserModel,
+    WalletTransactionModel,
 )
 from app.services.crm_loyalty_service import (
     ensure_customer_loyalty_card_number,
@@ -98,6 +105,14 @@ def create_membership_plan(
         raise HTTPException(status_code=400, detail="Points multiplier must be between 0 and 20.")
 
     all_branches = bool(payload.get("allBranches", True))
+    mgr_branch = resolve_user_branch_id(user, salon.id, db) if not is_manager_or_admin(user) else None
+    user_role_upper = (user.role or "").strip().upper()
+    assigned_branch = (getattr(user, "branch_id", None) or "").strip()
+    if assigned_branch and user_role_upper in ("SALON_MANAGER", "MANAGER") and all_branches:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers can only create plans for their assigned branch.",
+        )
     branch_id = ""
     if not all_branches:
         branch_id = resolve_write_branch_id(
@@ -152,6 +167,11 @@ def update_membership_plan(
         raise HTTPException(status_code=404, detail="Membership plan not found.")
     if not plan.all_branches and plan.branch_id:
         assert_record_branch_access(user, salon.id, plan.branch_id, db)
+    elif (getattr(user, "branch_id", None) or "").strip() and (user.role or "").strip().upper() in ("SALON_MANAGER", "MANAGER"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers cannot modify all-branch membership plans.",
+        )
 
     if "name" in payload and str(payload["name"] or "").strip():
         plan.name = str(payload["name"]).strip()
@@ -188,7 +208,18 @@ def update_membership_plan(
         )
         plan.perks_json = json.dumps(perks)
     if "allBranches" in payload:
-        plan.all_branches = bool(payload["allBranches"])
+        next_all = bool(payload["allBranches"])
+        if next_all and (getattr(user, "branch_id", None) or "").strip() and (user.role or "").strip().upper() in ("SALON_MANAGER", "MANAGER"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Branch-scoped managers cannot make a plan available across all branches.",
+            )
+        plan.all_branches = next_all
+        if not next_all:
+            raw_b = payload.get("branchId") or payload.get("branch_id") or plan.branch_id
+            plan.branch_id = resolve_write_branch_id(user, salon.id, raw_b, db, fallback="")
+        else:
+            plan.branch_id = ""
     if "isActive" in payload:
         plan.is_active = bool(payload["isActive"])
 
@@ -203,7 +234,7 @@ def delete_membership_plan(
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db),
 ):
-    _, salon = context
+    user, salon = context
     plan = (
         db.query(MembershipPlanModel)
         .filter(MembershipPlanModel.id == plan_id, MembershipPlanModel.salon_id == salon.id)
@@ -211,6 +242,13 @@ def delete_membership_plan(
     )
     if not plan:
         raise HTTPException(status_code=404, detail="Membership plan not found.")
+    if not plan.all_branches and plan.branch_id:
+        assert_record_branch_access(user, salon.id, plan.branch_id, db)
+    elif (getattr(user, "branch_id", None) or "").strip() and (user.role or "").strip().upper() in ("SALON_MANAGER", "MANAGER"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Branch-scoped managers cannot delete all-branch membership plans.",
+        )
     db.delete(plan)
     db.commit()
     return {"success": True, "id": plan_id}
@@ -310,6 +348,7 @@ def get_customer_membership_detail(
 
 @membership_router.post("/enroll")
 def enroll_customer_membership(
+    request: Request,
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db),
@@ -319,11 +358,10 @@ def enroll_customer_membership(
     if not customer_id:
         raise HTTPException(status_code=400, detail="customerId is required.")
 
-    cust = (
-        db.query(CustomerModel)
-        .filter(CustomerModel.id == customer_id, CustomerModel.salon_id == salon.id)
-        .first()
-    )
+    cust = apply_for_update(
+        db.query(CustomerModel).filter(CustomerModel.id == customer_id, CustomerModel.salon_id == salon.id),
+        db,
+    ).first()
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found in this salon.")
     assert_record_branch_access(user, salon.id, cust.branch_id, db)
@@ -339,6 +377,32 @@ def enroll_customer_membership(
         if not _is_customer_owned_by_staff(cust, staff_caller, owned_cids, owned_phones):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only enroll your own clients.")
 
+    idem_key = (request.headers.get("Idempotency-Key") or payload.get("idempotencyKey") or "").strip()
+    if idem_key:
+        existing_mem = (
+            db.query(CustomerMembershipModel)
+            .filter(
+                CustomerMembershipModel.salon_id == salon.id,
+                CustomerMembershipModel.customer_id == cust.id,
+                CustomerMembershipModel.notes.contains(f"[idem:{idem_key}]"),
+            )
+            .first()
+        )
+        if existing_mem:
+            existing_inv = (
+                db.query(InvoiceModel).filter(InvoiceModel.id == existing_mem.invoice_id).first()
+                if existing_mem.invoice_id
+                else None
+            )
+            return {
+                "success": True,
+                "idempotentReplay": True,
+                "membership": existing_mem.to_dict(),
+                "customer": cust.to_dict(),
+                **({"invoice": existing_inv.to_dict()} if existing_inv else {}),
+            }
+
+    caller_is_mgr = is_manager_or_admin(user)
     plan_id = str(payload.get("planId") or "").strip()
     plan = None
     if plan_id:
@@ -349,6 +413,12 @@ def enroll_customer_membership(
         )
         if not plan:
             raise HTTPException(status_code=404, detail="Membership plan not found.")
+        if not plan.is_active:
+            raise HTTPException(status_code=400, detail="Selected membership plan is inactive.")
+        if eff_branch_id and not plan.all_branches and (plan.branch_id or "").strip() and plan.branch_id != eff_branch_id:
+            raise HTTPException(status_code=403, detail="Selected membership plan is not valid for this branch.")
+    elif not caller_is_mgr:
+        raise HTTPException(status_code=400, detail="Please select an active membership plan (planId is required).")
 
     plan_name = (plan.name if plan else str(payload.get("planName") or payload.get("tierCode") or "Gold Member")).strip()
     tier_code = (plan.tier_code if plan else str(payload.get("tierCode") or plan_name)).strip()
@@ -357,21 +427,99 @@ def enroll_customer_membership(
         if plan
         else quantize_money(to_decimal(payload.get("discountPercent"), "10.00"))
     )
+    if not math.isfinite(discount_pct) or discount_pct < 0 or discount_pct > 100:
+        raise HTTPException(status_code=400, detail="Membership discount percent must be between 0 and 100.")
     points_mult = float(plan.points_multiplier if plan else (payload.get("pointsMultiplier") or 1.0))
-    duration_days = int(plan.duration_days if plan else (payload.get("durationDays") or 365))
-    amount_paid = float(
-        quantize_money(
-            to_decimal(
-                payload.get("amountPaid") if payload.get("amountPaid") is not None else (plan.price if plan else 0.0),
-                "0.00",
-            )
-        )
-    )
-    if amount_paid < 0:
-        raise HTTPException(status_code=400, detail="Membership amount paid cannot be negative.")
+    if not math.isfinite(points_mult) or points_mult < 0 or points_mult > 20:
+        raise HTTPException(status_code=400, detail="Points multiplier must be between 0 and 20.")
+    try:
+        duration_days = int(plan.duration_days if plan else (payload.get("durationDays") or 365))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid durationDays.")
+    if duration_days < 1 or duration_days > 3650:
+        raise HTTPException(status_code=400, detail="Membership duration must be between 1 and 3650 days.")
 
-    payment_method = str(payload.get("paymentMethod") or "UPI").strip().upper()
-    record_invoice = bool(payload.get("recordInvoice", amount_paid > 0))
+    if plan and not caller_is_mgr:
+        amount_paid_dec = quantize_money(to_decimal(plan.price, "0.00"))
+    else:
+        raw_amt = payload.get("amountPaid") if payload.get("amountPaid") is not None else (plan.price if plan else 0.0)
+        amount_paid_dec = quantize_money(to_decimal(raw_amt, "0.00"))
+    if amount_paid_dec < 0:
+        raise HTTPException(status_code=400, detail="Membership amount paid cannot be negative.")
+    amount_paid = float(amount_paid_dec)
+
+    raw_pm = str(payload.get("paymentMethod") or "UPI").strip().upper()
+    if "SPLIT" in raw_pm:
+        payment_method = "SPLIT"
+    elif "CASH" in raw_pm:
+        payment_method = "CASH"
+    elif "WALLET" in raw_pm:
+        payment_method = "WALLET"
+    elif "CARD" in raw_pm:
+        payment_method = "CARD"
+    elif "UPI" in raw_pm or "PHONEPE" in raw_pm or "GPAY" in raw_pm:
+        payment_method = "UPI"
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported payment method '{raw_pm}'.")
+
+    split_bd: Dict[str, Any] = {}
+    wallet_debit_dec = to_decimal("0.00")
+    branch_obj = (
+        db.query(BranchModel).filter(BranchModel.id == eff_branch_id, BranchModel.salon_id == salon.id).first()
+        if eff_branch_id
+        else None
+    )
+    eff_upi_vpa, _ = _resolve_upi(branch_obj, salon)
+    if amount_paid_dec > 0:
+        if payment_method == "CASH" and salon.cash_enabled is False:
+            raise HTTPException(status_code=400, detail="Cash payment is disabled for this salon.")
+        elif payment_method == "UPI" and not eff_upi_vpa:
+            raise HTTPException(status_code=400, detail="UPI is not configured for this branch or salon.")
+        elif payment_method == "WALLET":
+            wallet_debit_dec = amount_paid_dec
+        elif payment_method == "SPLIT":
+            raw_bd = payload.get("paymentBreakdown") or payload.get("splitDetails") or {}
+            if not isinstance(raw_bd, dict):
+                raise HTTPException(status_code=400, detail="Invalid split payment breakdown.")
+            c_d = quantize_money(to_decimal(raw_bd.get("cash"), "0.00"))
+            u_d = quantize_money(to_decimal(raw_bd.get("upi"), "0.00"))
+            cd_d = quantize_money(to_decimal(raw_bd.get("card"), "0.00"))
+            w_d = quantize_money(to_decimal(raw_bd.get("wallet"), "0.00"))
+            if any(x < 0 for x in (c_d, u_d, cd_d, w_d)):
+                raise HTTPException(status_code=400, detail="Split payment amounts cannot be negative.")
+            if u_d > 0 and not eff_upi_vpa:
+                raise HTTPException(status_code=400, detail="UPI is not configured for this branch or salon.")
+            if c_d > 0 and salon.cash_enabled is False:
+                raise HTTPException(status_code=400, detail="Cash payment is disabled for this salon.")
+            if quantize_money(c_d + u_d + cd_d + w_d) < amount_paid_dec:
+                raise HTTPException(status_code=400, detail="Split payment total is less than membership price.")
+            wallet_debit_dec = w_d
+            split_bd = {"cash": float(c_d), "upi": float(u_d), "card": float(cd_d), "wallet": float(w_d)}
+
+    provided_ref = str(payload.get("transactionReference") or payload.get("bankReference") or "").strip()
+    if provided_ref:
+        dup_pay = db.query(PaymentModel).filter(
+            PaymentModel.salon_id == salon.id,
+            PaymentModel.status == "completed",
+            PaymentModel.provider_ref_id == provided_ref,
+        ).first()
+        if dup_pay:
+            raise HTTPException(status_code=409, detail=f"Duplicate payment reference '{provided_ref}'.")
+
+    if wallet_debit_dec > 0:
+        updated_wallet = db.query(CustomerModel).filter(
+            CustomerModel.id == cust.id,
+            CustomerModel.salon_id == salon.id,
+            CustomerModel.wallet_balance >= float(wallet_debit_dec),
+        ).update(
+            {CustomerModel.wallet_balance: CustomerModel.wallet_balance - float(wallet_debit_dec)},
+            synchronize_session=False,
+        )
+        if updated_wallet != 1:
+            raise HTTPException(status_code=400, detail="Insufficient customer wallet balance for membership enrollment.")
+        db.refresh(cust)
+
+    record_invoice = amount_paid_dec > 0
 
     # Expire/supersede any existing active memberships for this customer
     prior_active = (
@@ -391,10 +539,10 @@ def enroll_customer_membership(
 
     invoice_dict = None
     invoice_id = None
-    if record_invoice and amount_paid > 0:
+    if record_invoice:
         clean_slug = "".join(c for c in (salon.slug or salon.name or "MAIN") if c.isalnum())[:6].upper() or "MAIN"
         inv_number = f"RVX-MEM-{clean_slug}-{now.strftime('%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
-        txn_ref = str(payload.get("transactionReference") or f"MEM-{uuid.uuid4().hex[:8].upper()}").strip()
+        txn_ref = provided_ref or f"MEM-{uuid.uuid4().hex[:8].upper()}"
         inv_items = [
             {
                 "id": plan.id if plan else f"mem_{uuid.uuid4().hex[:8]}",
@@ -426,6 +574,7 @@ def enroll_customer_membership(
             tax_amount=0.0,
             grand_total=amount_paid,
             payment_method=payment_method,
+            payment_breakdown_json=json.dumps(split_bd if payment_method == "SPLIT" else {}),
             status="paid",
             amount_received=amount_paid,
             change_given=0.0,
@@ -438,6 +587,22 @@ def enroll_customer_membership(
         )
         db.add(inv)
         db.flush()
+        if wallet_debit_dec > 0:
+            bal_after = float(cust.wallet_balance or 0.0)
+            bal_before = round(bal_after + float(wallet_debit_dec), 2)
+            db.add(WalletTransactionModel(
+                salon_id=salon.id,
+                customer_id=cust.id,
+                invoice_id=inv.id,
+                txn_type="debit",
+                amount=float(wallet_debit_dec),
+                balance_before=bal_before,
+                balance_after=bal_after,
+                idempotency_key=f"mem_enroll:{inv.id}",
+                performed_by_user_id=user.id,
+                performed_by_name=user.name,
+                notes=f"Membership enrollment: {plan_name}",
+            ))
         db.add(
             PaymentModel(
                 id=f"pay_{uuid.uuid4().hex[:12]}",
@@ -457,11 +622,15 @@ def enroll_customer_membership(
                 confirmed_at=now,
             )
         )
-        _apply_invoice_settlement_to_shift(db, salon.id, inv, payment_method, {})
-        cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + to_decimal(amount_paid, "0.00")))
+        _apply_invoice_settlement_to_shift(db, salon.id, inv, payment_method, split_bd)
+        cust.total_spend = float(quantize_money(to_decimal(cust.total_spend, "0.00") + amount_paid_dec))
         cust.total_spent = cust.total_spend
         invoice_id = inv.id
         invoice_dict = inv.to_dict()
+
+    note_val = str(payload.get("notes") or "").strip()
+    if idem_key:
+        note_val = f"{note_val} [idem:{idem_key}]".strip()
 
     membership = CustomerMembershipModel(
         id=f"cmem_{uuid.uuid4().hex[:12]}",
@@ -479,7 +648,7 @@ def enroll_customer_membership(
         amount_paid=amount_paid,
         payment_method=payment_method,
         invoice_id=invoice_id,
-        notes=str(payload.get("notes") or "").strip(),
+        notes=note_val,
         created_by_user_id=user.id,
         created_by_name=user.name,
         created_at=now,
@@ -492,7 +661,11 @@ def enroll_customer_membership(
     cust.membership_expires_at = expires_at
     ensure_customer_loyalty_card_number(db, cust)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Concurrent enrollment or duplicate reference detected. Please retry.")
     db.refresh(membership)
     db.refresh(cust)
     res: Dict[str, Any] = {
@@ -525,15 +698,22 @@ def cancel_customer_membership(
     assert_record_branch_access(user, salon.id, membership.branch_id, db)
 
     membership.status = "cancelled"
+    db.flush()
     cust = (
         db.query(CustomerModel)
         .filter(CustomerModel.id == membership.customer_id, CustomerModel.salon_id == salon.id)
         .first()
     )
     if cust:
-        cust.vip_tier = "Standard"
-        cust.membership_plan_id = ""
-        cust.membership_expires_at = None
+        other_active = get_active_customer_membership(db, salon.id, cust.id)
+        if not other_active:
+            cust.vip_tier = "Standard"
+            cust.membership_plan_id = ""
+            cust.membership_expires_at = None
+        else:
+            cust.vip_tier = other_active.tier_code
+            cust.membership_plan_id = other_active.plan_id or ""
+            cust.membership_expires_at = other_active.expires_at
 
     db.commit()
     db.refresh(membership)

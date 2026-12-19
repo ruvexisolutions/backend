@@ -33,7 +33,7 @@ def upgrade() -> None:
     inspector = None if is_offline else sa.inspect(bind)
     tables = [] if is_offline else inspector.get_table_names()
 
-    dt_type = "TIMESTAMPTZ" if dialect_name == "postgresql" else "DATETIME"
+    dt_type = "TIMESTAMP" if dialect_name == "postgresql" else "DATETIME"
     bool_true = "TRUE" if dialect_name == "postgresql" else "1"
 
     # 1. Extend customers
@@ -44,7 +44,7 @@ def upgrade() -> None:
         _add_col_if_missing(dialect_name, is_offline, c_cols, "customers", "loyalty_lifetime_points", "INTEGER DEFAULT 0")
         _add_col_if_missing(dialect_name, is_offline, c_cols, "customers", "membership_plan_id", "VARCHAR(64) DEFAULT ''")
         _add_col_if_missing(dialect_name, is_offline, c_cols, "customers", "membership_expires_at", dt_type)
-        if dialect_name == "postgresql":
+        if dialect_name in ("postgresql", "sqlite"):
             op.execute(sa.text("CREATE UNIQUE INDEX IF NOT EXISTS ix_customers_loyalty_card_number ON customers (loyalty_card_number)"))
 
     # 2. Extend staff
@@ -205,4 +205,67 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    pass
+    is_offline = op.get_context().as_sql
+    bind = op.get_bind()
+    inspector = None if is_offline else sa.inspect(bind)
+    tables = [] if is_offline else inspector.get_table_names()
+
+    for tbl in (
+        "staff_payouts",
+        "staff_attendance_logs",
+        "loyalty_transactions",
+        "loyalty_configs",
+        "customer_memberships",
+        "membership_plans",
+    ):
+        if is_offline or tbl in tables:
+            op.drop_table(tbl)
+
+    if is_offline or "invoices" in tables:
+        inv_cols = [] if is_offline else [c["name"] for c in inspector.get_columns("invoices")]
+        drop_inv = [
+            col for col in (
+                "edit_history_json",
+                "edited_by_name",
+                "edited_by_user_id",
+                "edited_at",
+                "membership_tier_snapshot",
+                "membership_discount_amount",
+                "membership_discount_percent",
+            )
+            if is_offline or col in inv_cols
+        ]
+        if drop_inv:
+            with op.batch_alter_table("invoices") as batch_op:
+                for col in drop_inv:
+                    batch_op.drop_column(col)
+
+    if is_offline or "staff" in tables:
+        st_cols = [] if is_offline else [c["name"] for c in inspector.get_columns("staff")]
+        drop_st = [
+            col for col in ("payout_upi", "pay_cycle", "salary_type", "base_salary")
+            if is_offline or col in st_cols
+        ]
+        if drop_st:
+            with op.batch_alter_table("staff") as batch_op:
+                for col in drop_st:
+                    batch_op.drop_column(col)
+
+    if is_offline or "customers" in tables:
+        if not is_offline:
+            op.execute(sa.text("DROP INDEX IF EXISTS ix_customers_loyalty_card_number"))
+        c_cols = [] if is_offline else [c["name"] for c in inspector.get_columns("customers")]
+        drop_c = [
+            col for col in (
+                "membership_expires_at",
+                "membership_plan_id",
+                "loyalty_lifetime_points",
+                "loyalty_stamps",
+                "loyalty_card_number",
+            )
+            if is_offline or col in c_cols
+        ]
+        if drop_c:
+            with op.batch_alter_table("customers") as batch_op:
+                for col in drop_c:
+                    batch_op.drop_column(col)

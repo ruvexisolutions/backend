@@ -239,14 +239,22 @@ _RATE_LIMIT_BUCKETS: Dict[str, list[float]] = defaultdict(list)
 
 def check_rate_limit(bucket: str, key: str, max_requests: int, window_seconds: int) -> bool:
     """
-    Thread-safe in-memory sliding-window rate limiter.
+    Thread-safe in-memory sliding-window rate limiter with stale-bucket eviction.
     Returns True if the request is allowed, False if the limit is exceeded.
     """
     now = time.monotonic()
     cutoff = now - window_seconds
     composite = f"{bucket}:{key}"
     with _RATE_LIMIT_LOCK:
-        timestamps = [ts for ts in _RATE_LIMIT_BUCKETS[composite] if ts > cutoff]
+        # Periodically evict stale keys to avoid unbounded memory growth
+        if len(_RATE_LIMIT_BUCKETS) > 1024:
+            stale_keys = [
+                k for k, vals in _RATE_LIMIT_BUCKETS.items()
+                if not vals or vals[-1] <= cutoff
+            ]
+            for sk in stale_keys:
+                _RATE_LIMIT_BUCKETS.pop(sk, None)
+        timestamps = [ts for ts in _RATE_LIMIT_BUCKETS.get(composite, []) if ts > cutoff]
         if len(timestamps) >= max_requests:
             _RATE_LIMIT_BUCKETS[composite] = timestamps
             return False

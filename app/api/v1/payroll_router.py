@@ -1,7 +1,7 @@
 """Staff Payroll, Muster Attendance Roll, Commissions & Payout Settlement API (/api/v1/payroll/*)."""
 
 import calendar
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import re
@@ -36,9 +36,22 @@ from app.core.models import (
 payroll_router = APIRouter(prefix="/api/v1/payroll", tags=["Payroll"])
 
 
+def _ist_now() -> datetime:
+    return datetime.utcnow() + timedelta(hours=5, minutes=30)
+
+
 def _parse_month_bounds(month_str: Optional[str]) -> Tuple[str, str, str, int]:
-    now = datetime.utcnow()
+    now = _ist_now()
     clean = (month_str or "").strip()
+    if not clean:
+        cur_m = now.strftime("%Y-%m")
+        days_in_month = calendar.monthrange(now.year, now.month)[1]
+        return (
+            cur_m,
+            f"{now.year:04d}-{now.month:02d}-01",
+            f"{now.year:04d}-{now.month:02d}-{days_in_month:02d}",
+            days_in_month,
+        )
     if re.match(r"^\d{4}-\d{2}$", clean):
         year, mon = int(clean[:4]), int(clean[5:7])
         if 1 <= mon <= 12:
@@ -49,14 +62,7 @@ def _parse_month_bounds(month_str: Optional[str]) -> Tuple[str, str, str, int]:
                 f"{year:04d}-{mon:02d}-{days_in_month:02d}",
                 days_in_month,
             )
-    cur_m = now.strftime("%Y-%m")
-    days_in_month = calendar.monthrange(now.year, now.month)[1]
-    return (
-        cur_m,
-        f"{now.year:04d}-{now.month:02d}-01",
-        f"{now.year:04d}-{now.month:02d}-{days_in_month:02d}",
-        days_in_month,
-    )
+    raise HTTPException(status_code=400, detail="month / periodMonth must be formatted as YYYY-MM.")
 
 
 def _invoice_date_iso(inv: InvoiceModel) -> str:
@@ -94,7 +100,7 @@ def _compute_staff_monthly_earnings(
 
     for inv in inv_q:
         d_iso = _invoice_date_iso(inv)
-        if d_iso and (d_iso < period_start or d_iso > period_end):
+        if not d_iso or d_iso < period_start or d_iso > period_end:
             continue
         subtotal_dec = to_decimal(inv.subtotal, "0.00")
         grand_dec = to_decimal(inv.grand_total, "0.00")
@@ -123,7 +129,10 @@ def _compute_staff_monthly_earnings(
             qty = max(1, int(itm.get("quantity") or 1))
             price_dec = to_decimal(itm.get("price") or itm.get("unitPrice"), "0.00")
             line_rev = price_dec * Decimal(qty) * net_scale
-            is_svc = str(itm.get("type") or "service").lower() != "product"
+            line_type = str(itm.get("type") or "service").strip().lower()
+            if line_type == "membership":
+                continue
+            is_svc = line_type != "product"
 
             raw_list = itm.get("staffList")
             if isinstance(raw_list, list) and len(raw_list) > 0:
@@ -181,6 +190,8 @@ def _build_payroll_summary_rows(
         )
         .all()
     )
+    if branch_id:
+        att_rows = filter_branch_scoped_records(att_rows, branch_id)
     att_by_staff: Dict[str, List[StaffAttendanceLogModel]] = {}
     for a in att_rows:
         att_by_staff.setdefault(a.staff_id, []).append(a)
@@ -194,13 +205,20 @@ def _build_payroll_summary_rows(
         .order_by(StaffPayoutModel.created_at.desc())
         .all()
     )
+    if branch_id:
+        payout_rows = filter_branch_scoped_records(payout_rows, branch_id)
     payouts_by_staff: Dict[str, List[StaffPayoutModel]] = {}
     for p in payout_rows:
         payouts_by_staff.setdefault(p.staff_id, []).append(p)
 
-    # Load linked user system roles
+    # Load linked user system roles (email first, phone tail-10 fallback)
     users = db.query(UserModel).filter(UserModel.salon_id == salon_id).all()
     role_by_email = {(u.email or "").strip().lower(): (u.role or "SALON_RECEPTIONIST").upper() for u in users if u.email}
+    role_by_phone: Dict[str, str] = {}
+    for u in users:
+        digits = "".join(c for c in (u.phone or "") if c.isdigit())
+        if len(digits) >= 10:
+            role_by_phone[digits[-10:]] = (u.role or "SALON_RECEPTIONIST").upper()
 
     summary: List[Dict[str, Any]] = []
     for st in staff_members:
@@ -218,27 +236,33 @@ def _build_payroll_summary_rows(
         salary_type = (st.salary_type or "commission_only").strip().lower()
         base_salary_dec = quantize_money(to_decimal(st.base_salary, "0.00"))
 
+        pay_cycle = (st.pay_cycle or "monthly").strip().lower()
+        effective_base_dec = base_salary_dec
+        if pay_cycle == "weekly" and days_in_month > 0:
+            effective_base_dec = quantize_money(base_salary_dec * Decimal(days_in_month) / Decimal("7"))
+
         if salary_type == "fixed_salary":
             comm_dec = Decimal("0.00")
-            base_earned_dec = base_salary_dec
+            base_earned_dec = effective_base_dec
         elif salary_type == "base_plus_commission":
             comm_dec = quantize_money((rev_dec * comm_rate_dec) / Decimal("100.00"))
-            base_earned_dec = base_salary_dec
+            base_earned_dec = effective_base_dec
         else:
             # commission_only (default)
             comm_dec = quantize_money((rev_dec * comm_rate_dec) / Decimal("100.00"))
             base_earned_dec = Decimal("0.00")
 
-        # If attendance logs exist and absents are recorded on fixed/base salary, prorate absent deduction info cleanly
-        if base_earned_dec > Decimal("0.00") and absents > 0 and days_in_month > 0:
+        # Prorate fixed/base salary when absents OR half-days are recorded
+        if base_earned_dec > Decimal("0.00") and (absents > 0 or half_days > 0) and days_in_month > 0:
             payable_days = max(0.0, float(days_in_month) - absents - (half_days * 0.5))
             base_earned_dec = quantize_money((base_earned_dec * Decimal(str(payable_days))) / Decimal(days_in_month))
 
         st_payouts = payouts_by_staff.get(st.id, [])
-        bonus_dec = sum((to_decimal(p.bonus_amount, "0.00") for p in st_payouts), Decimal("0.00"))
-        deduction_dec = sum((to_decimal(p.deduction_amount, "0.00") for p in st_payouts), Decimal("0.00"))
-        advance_dec = sum((to_decimal(p.advance_amount, "0.00") for p in st_payouts), Decimal("0.00"))
-        paid_dec = sum((to_decimal(p.paid_amount, "0.00") for p in st_payouts if p.status == "paid"), Decimal("0.00"))
+        active_payouts = [p for p in st_payouts if (p.status or "").lower() not in ("draft", "cancelled")]
+        bonus_dec = sum((to_decimal(p.bonus_amount, "0.00") for p in active_payouts), Decimal("0.00"))
+        deduction_dec = sum((to_decimal(p.deduction_amount, "0.00") for p in active_payouts), Decimal("0.00"))
+        advance_dec = sum((to_decimal(p.advance_amount, "0.00") for p in active_payouts), Decimal("0.00"))
+        paid_dec = sum((to_decimal(p.paid_amount, "0.00") for p in st_payouts if (p.status or "").lower() == "paid"), Decimal("0.00"))
 
         gross_earned_dec = quantize_money(base_earned_dec + comm_dec + tips_dec + bonus_dec)
         net_payable_dec = max(Decimal("0.00"), quantize_money(gross_earned_dec - deduction_dec - advance_dec))
@@ -248,7 +272,9 @@ def _build_payroll_summary_rows(
             "partial" if paid_dec > Decimal("0.00") else "pending"
         )
 
-        linked_role = role_by_email.get((st.email or "").strip().lower(), "")
+        st_email = (st.email or "").strip().lower()
+        st_digits = "".join(c for c in (st.phone or "") if c.isdigit())
+        linked_role = role_by_email.get(st_email, "") or (role_by_phone.get(st_digits[-10:], "") if len(st_digits) >= 10 else "")
         summary.append({
             "staffId": st.id,
             "staffName": st.name,
@@ -328,14 +354,40 @@ def get_my_payroll_summary(
     """Allows a logged-in staff member to inspect strictly their own payroll/earnings summary."""
     user, salon = context
     eff_branch_id = resolve_user_branch_id(user, salon.id, db)
+    period_month, period_start, period_end, days_in_month = _parse_month_bounds(month)
     linked_st = resolve_linked_staff_record(db, user, salon.id, branch_id=eff_branch_id)
     if not linked_st:
-        return {"periodMonth": _parse_month_bounds(month)[0], "staffPayroll": []}
-    period_month, period_start, period_end, days_in_month = _parse_month_bounds(month)
+        return {
+            "periodMonth": period_month,
+            "periodStart": period_start,
+            "periodEnd": period_end,
+            "totals": {
+                "totalGrossEarned": 0.0,
+                "totalNetPayable": 0.0,
+                "totalPaid": 0.0,
+                "totalBalanceDue": 0.0,
+                "totalSalesRevenue": 0.0,
+                "totalCommission": 0.0,
+            },
+            "staffPayroll": [],
+        }
     rows = _build_payroll_summary_rows(
         db, salon.id, [linked_st], period_month, period_start, period_end, days_in_month, eff_branch_id
     )
-    return {"periodMonth": period_month, "staffPayroll": rows}
+    return {
+        "periodMonth": period_month,
+        "periodStart": period_start,
+        "periodEnd": period_end,
+        "totals": {
+            "totalGrossEarned": round(sum(r["grossEarned"] for r in rows), 2),
+            "totalNetPayable": round(sum(r["netPayable"] for r in rows), 2),
+            "totalPaid": round(sum(r["paidAmount"] for r in rows), 2),
+            "totalBalanceDue": round(sum(r["balanceDue"] for r in rows), 2),
+            "totalSalesRevenue": round(sum(r["salesRevenue"] for r in rows), 2),
+            "totalCommission": round(sum(r["commissionEarned"] for r in rows), 2),
+        },
+        "staffPayroll": rows,
+    }
 
 
 @payroll_router.get("/attendance")
@@ -378,15 +430,21 @@ def upsert_staff_attendance(
         raise HTTPException(status_code=404, detail="Staff member not found.")
     assert_record_branch_access(user, salon.id, st.branch_id, db)
 
-    work_date = str(payload.get("workDate") or datetime.utcnow().strftime("%Y-%m-%d")).strip()
+    work_date = str(payload.get("workDate") or _ist_now().strftime("%Y-%m-%d")).strip()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", work_date):
         raise HTTPException(status_code=400, detail="workDate must be YYYY-MM-DD.")
+    try:
+        datetime.strptime(work_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="workDate is not a valid calendar date.")
 
     att_status = str(payload.get("status") or "present").strip().lower()
     if att_status not in ("present", "half_day", "absent", "leave", "holiday"):
         raise HTTPException(status_code=400, detail="Invalid attendance status.")
 
-    hours_worked = float(payload.get("hoursWorked") or (8.0 if att_status == "present" else (4.0 if att_status == "half_day" else 0.0)))
+    raw_hours = payload.get("hoursWorked")
+    default_hours = 8.0 if att_status == "present" else (4.0 if att_status == "half_day" else 0.0)
+    hours_worked = float(default_hours if raw_hours is None or str(raw_hours).strip() == "" else raw_hours)
     if hours_worked < 0 or hours_worked > 24:
         raise HTTPException(status_code=400, detail="hoursWorked must be between 0 and 24.")
 
@@ -495,8 +553,13 @@ def create_staff_payout(
         raise HTTPException(status_code=400, detail="Paid amount cannot be negative.")
 
     payout_status = str(payload.get("status") or ("paid" if paid_dec > Decimal("0") else "draft")).strip().lower()
-    if payout_status not in ("draft", "approved", "paid"):
-        raise HTTPException(status_code=400, detail="Status must be draft, approved, or paid.")
+    if payout_status not in ("draft", "approved", "paid", "cancelled"):
+        raise HTTPException(status_code=400, detail="Status must be draft, approved, paid, or cancelled.")
+    if payout_status == "paid" and paid_dec > default_due_dec + Decimal("0.01") and not payload.get("allowOverpayment"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Paid amount (₹{float(paid_dec):,.2f}) exceeds remaining balance due (₹{float(default_due_dec):,.2f}).",
+        )
 
     payment_method = str(payload.get("paymentMethod") or "Bank Transfer").strip()
     payment_ref = str(payload.get("paymentReference") or "").strip()
@@ -513,7 +576,7 @@ def create_staff_payout(
             category="Staff Payroll",
             amount=float(paid_dec),
             payment_method=payment_method,
-            date=now.strftime("%Y-%m-%d"),
+            date=_ist_now().strftime("%Y-%m-%d"),
             recorded_by_name=user.name,
             notes=notes or f"Payroll payout {period_month} ({st.role})",
             created_at=now,
@@ -585,6 +648,11 @@ def update_staff_payout(
         if val < Decimal("0"):
             raise HTTPException(status_code=400, detail="Deduction cannot be negative.")
         payout.deduction_amount = float(val)
+    if "advanceAmount" in payload:
+        val = quantize_money(to_decimal(payload["advanceAmount"], "0.00"))
+        if val < Decimal("0"):
+            raise HTTPException(status_code=400, detail="Advance cannot be negative.")
+        payout.advance_amount = float(val)
     if "paidAmount" in payload:
         val = quantize_money(to_decimal(payload["paidAmount"], "0.00"))
         if val < Decimal("0"):
@@ -597,15 +665,49 @@ def update_staff_payout(
     if "notes" in payload:
         payout.notes = str(payload["notes"] or "").strip()
 
+    payout.net_payable = max(
+        0.0,
+        float(
+            quantize_money(
+                to_decimal(payout.base_salary_amount, "0.00")
+                + to_decimal(payout.commission_amount, "0.00")
+                + to_decimal(payout.tips_amount, "0.00")
+                + to_decimal(payout.bonus_amount, "0.00")
+                - to_decimal(payout.deduction_amount, "0.00")
+                - to_decimal(payout.advance_amount, "0.00")
+            )
+        ),
+    )
+
     next_status = str(payload.get("status") or payout.status).strip().lower()
-    if next_status not in ("draft", "approved", "paid"):
+    if next_status not in ("draft", "approved", "paid", "cancelled"):
         raise HTTPException(status_code=400, detail="Invalid payout status.")
 
-    if next_status == "paid" and payout.status != "paid":
-        if float(payout.paid_amount or 0.0) <= 0:
-            payout.paid_amount = float(payout.net_payable or 0.0)
-        payout.paid_at = datetime.utcnow()
-        if not payout.expense_id and float(payout.paid_amount or 0.0) > 0 and payload.get("recordExpense", True) is not False:
+    if next_status == "cancelled":
+        if payout.expense_id:
+            linked_exp = db.query(ExpenseModel).filter(
+                ExpenseModel.id == payout.expense_id,
+                ExpenseModel.salon_id == salon.id,
+            ).first()
+            if linked_exp:
+                db.delete(linked_exp)
+            payout.expense_id = None
+        payout.paid_amount = 0.0
+    elif next_status == "paid":
+        if payout.status != "paid":
+            if float(payout.paid_amount or 0.0) <= 0:
+                payout.paid_amount = float(payout.net_payable or 0.0)
+            payout.paid_at = datetime.utcnow()
+        if payout.expense_id:
+            linked_exp = db.query(ExpenseModel).filter(
+                ExpenseModel.id == payout.expense_id,
+                ExpenseModel.salon_id == salon.id,
+            ).first()
+            if linked_exp:
+                linked_exp.amount = float(payout.paid_amount)
+                linked_exp.payment_method = payout.payment_method or linked_exp.payment_method
+                linked_exp.notes = payout.notes or linked_exp.notes
+        elif float(payout.paid_amount or 0.0) > 0 and payload.get("recordExpense", True) is not False:
             exp = ExpenseModel(
                 id=f"exp_{uuid.uuid4().hex[:12]}",
                 salon_id=salon.id,
@@ -614,7 +716,7 @@ def update_staff_payout(
                 category="Staff Payroll",
                 amount=float(payout.paid_amount),
                 payment_method=payout.payment_method or "Bank Transfer",
-                date=datetime.utcnow().strftime("%Y-%m-%d"),
+                date=_ist_now().strftime("%Y-%m-%d"),
                 recorded_by_name=user.name,
                 notes=payout.notes or f"Payroll payout {payout.period_month}",
                 created_at=datetime.utcnow(),
@@ -622,6 +724,16 @@ def update_staff_payout(
             db.add(exp)
             db.flush()
             payout.expense_id = exp.id
+    elif payout.expense_id:
+        # Moving back from paid to draft/approved removes linked paid expense
+        linked_exp = db.query(ExpenseModel).filter(
+            ExpenseModel.id == payout.expense_id,
+            ExpenseModel.salon_id == salon.id,
+        ).first()
+        if linked_exp:
+            db.delete(linked_exp)
+        payout.expense_id = None
+        payout.paid_amount = 0.0
     payout.status = next_status
 
     db.commit()

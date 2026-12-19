@@ -24,6 +24,7 @@ from app.api.v1.router import (
 )
 from app.core.database import get_db
 from app.core.models import (
+    CustomerMembershipModel,
     CustomerModel,
     LoyaltyConfigModel,
     LoyaltyTransactionModel,
@@ -241,21 +242,32 @@ def adjust_customer_loyalty(
         raise HTTPException(status_code=404, detail="Customer not found.")
     assert_record_branch_access(user, salon.id, cust.branch_id, db)
 
-    points_delta = int(payload.get("pointsDelta") or 0)
-    stamps_delta = int(payload.get("stampsDelta") or 0)
+    try:
+        points_delta = int(payload.get("pointsDelta") or 0)
+        stamps_delta = int(payload.get("stampsDelta") or 0)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="pointsDelta and stampsDelta must be integers.")
     if points_delta == 0 and stamps_delta == 0:
         raise HTTPException(status_code=400, detail="Provide a non-zero pointsDelta or stampsDelta.")
 
     reason = str(payload.get("reason") or payload.get("description") or "Manual loyalty adjustment").strip()
-    new_points = int(cust.loyalty_points or 0) + points_delta
-    new_stamps = int(cust.loyalty_stamps or 0) + stamps_delta
-    if new_points < 0 or new_stamps < 0:
-        raise HTTPException(status_code=400, detail="Adjustment would make customer loyalty points or stamps negative.")
+    filters = [CustomerModel.id == customer_id, CustomerModel.salon_id == salon.id]
+    if points_delta < 0:
+        filters.append(CustomerModel.loyalty_points >= abs(points_delta))
+    if stamps_delta < 0:
+        filters.append(CustomerModel.loyalty_stamps >= abs(stamps_delta))
 
-    cust.loyalty_points = new_points
-    cust.loyalty_stamps = new_stamps
+    updates: Dict[Any, Any] = {
+        CustomerModel.loyalty_points: CustomerModel.loyalty_points + points_delta,
+        CustomerModel.loyalty_stamps: CustomerModel.loyalty_stamps + stamps_delta,
+    }
     if points_delta > 0:
-        cust.loyalty_lifetime_points = int(cust.loyalty_lifetime_points or 0) + points_delta
+        updates[CustomerModel.loyalty_lifetime_points] = CustomerModel.loyalty_lifetime_points + points_delta
+
+    updated = db.query(CustomerModel).filter(*filters).update(updates, synchronize_session=False)
+    if updated != 1:
+        raise HTTPException(status_code=400, detail="Adjustment would make customer loyalty points or stamps negative.")
+    db.refresh(cust)
     ensure_customer_loyalty_card_number(db, cust)
 
     record_loyalty_transaction(
@@ -301,15 +313,28 @@ def redeem_loyalty_stamp_reward(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access restricted to your own clients.")
 
     cfg = get_effective_loyalty_config(db, salon.id)
+    if not cfg.get("isEnabled", True):
+        raise HTTPException(status_code=400, detail="Loyalty program is currently disabled for this salon.")
     stamp_target = max(1, int(cfg.get("stampTarget") or 10))
-    cur_stamps = int(cust.loyalty_stamps or 0)
-    if cur_stamps < stamp_target:
+    updated = (
+        db.query(CustomerModel)
+        .filter(
+            CustomerModel.id == customer_id,
+            CustomerModel.salon_id == salon.id,
+            CustomerModel.loyalty_stamps >= stamp_target,
+        )
+        .update(
+            {CustomerModel.loyalty_stamps: CustomerModel.loyalty_stamps - stamp_target},
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        cur_stamps = int(cust.loyalty_stamps or 0)
         raise HTTPException(
             status_code=400,
-            detail=f"Customer has {cur_stamps}/{stamp_target} stamps. Need {stamp_target - cur_stamps} more visit(s) to unlock '{cfg.get('stampRewardTitle')}'.",
+            detail=f"Customer has {cur_stamps}/{stamp_target} stamps. Need {max(0, stamp_target - cur_stamps)} more visit(s) to unlock '{cfg.get('stampRewardTitle')}'.",
         )
-
-    cust.loyalty_stamps = cur_stamps - stamp_target
+    db.refresh(cust)
     reward_title = str(payload.get("notes") or cfg.get("stampRewardTitle") or "Stamp Reward Redeemed").strip()
     record_loyalty_transaction(
         db,
@@ -335,7 +360,7 @@ def get_public_customer_loyalty_card(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Public masked digital loyalty card view for WhatsApp links (rate-limited, no full PII)."""
+    """Public masked digital loyalty card view by opaque card number only (no phone enumeration, read-only)."""
     _enforce_ip_rate_limit(
         request,
         "public_loyalty_card",
@@ -343,28 +368,42 @@ def get_public_customer_loyalty_card(
         window_seconds=300,
         detail="Too many loyalty card lookups. Please wait a few minutes.",
     )
-    salon = db.query(SalonModel).filter(SalonModel.slug == salon_slug).first()
+    salon = db.query(SalonModel).filter(SalonModel.slug.ilike(salon_slug.strip())).first()
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found.")
 
-    clean = card_or_phone.strip()
+    clean = card_or_phone.strip().upper()
+    if not clean.startswith("RVX-"):
+        raise HTTPException(status_code=404, detail="Please use your digital loyalty card number (RVX-...).")
     cust = (
         db.query(CustomerModel)
         .filter(
             CustomerModel.salon_id == salon.id,
-            CustomerModel.loyalty_card_number == clean.upper(),
+            CustomerModel.loyalty_card_number == clean,
         )
         .first()
     )
     if not cust:
-        cust = _find_salon_customer_by_phone(db, salon.id, clean)
-    if not cust:
         raise HTTPException(status_code=404, detail="Loyalty card not found.")
 
     cfg = get_effective_loyalty_config(db, salon.id)
-    card_num = ensure_customer_loyalty_card_number(db, cust, commit=True)
-    active_mem = get_active_customer_membership(db, salon.id, cust.id)
-    db.commit()
+    # Read-only lookup: avoid mutating DB rows on public unauthenticated GET
+    now = datetime.utcnow()
+    active_mem_rows = (
+        db.query(CustomerMembershipModel)
+        .filter(
+            CustomerMembershipModel.salon_id == salon.id,
+            CustomerMembershipModel.customer_id == cust.id,
+            CustomerMembershipModel.status == "active",
+        )
+        .order_by(CustomerMembershipModel.created_at.desc())
+        .all()
+    )
+    active_mem = next(
+        (r for r in active_mem_rows if not r.expires_at or r.expires_at.replace(tzinfo=None) >= now),
+        None,
+    )
+    card_num = cust.loyalty_card_number or clean
 
     phone_digits = "".join(c for c in (cust.phone or "") if c.isdigit())
     masked_phone = f"******{phone_digits[-4:]}" if len(phone_digits) >= 4 else ""
