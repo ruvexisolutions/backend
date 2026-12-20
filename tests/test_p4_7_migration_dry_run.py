@@ -20,7 +20,7 @@ def _make_alembic_cfg(db_url: str) -> Config:
 
 
 def test_expected_alembic_head_matches_script_directory():
-    assert EXPECTED_ALEMBIC_HEAD == "0006_prr02b_trial_backfill"
+    assert EXPECTED_ALEMBIC_HEAD == "0012_combined_packages_entitlements"
 
 
 def test_scenario_a_fresh_db_upgrade_to_head(tmp_path):
@@ -32,7 +32,7 @@ def test_scenario_a_fresh_db_upgrade_to_head(tmp_path):
     eng = create_engine(db_url)
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0006_prr02b_trial_backfill"
+        assert rev == EXPECTED_ALEMBIC_HEAD
         tables = set(inspect(conn).get_table_names())
         for expected in (
             "salons",
@@ -84,7 +84,7 @@ def test_scenario_b_prod_like_substitute_stamp_0001_and_upgrade(tmp_path):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0006_prr02b_trial_backfill"
+        assert rev == EXPECTED_ALEMBIC_HEAD
         tables = set(inspect(conn).get_table_names())
         # Legacy tables preserved
         assert "system_migrations" in tables

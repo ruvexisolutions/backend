@@ -138,9 +138,9 @@ def _seed_receptionist_salons(db):
     db.commit()
 
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_rcp_own_a", "salon_id": "sln_rcp_a", "tok_ver": 1}),
-        "rec_a1_tok": create_access_token({"sub": "usr_rcp_rec_a1", "salon_id": "sln_rcp_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_rcp_own_b", "salon_id": "sln_rcp_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_rcp_own_a", "salon_id": "sln_rcp_a", "tv": 1}),
+        "rec_a1_tok": create_access_token({"sub": "usr_rcp_rec_a1", "salon_id": "sln_rcp_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_rcp_own_b", "salon_id": "sln_rcp_b", "tv": 1}),
     }
 
 

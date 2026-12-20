@@ -1,14 +1,14 @@
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 from app.core.config import get_app_env, validate_startup_config, verify_database_identity
 from app.core.database import engine, Base, SessionLocal
 from app.core.seed import seed_database
-from app.api.v1.router import router as api_v1_router
+from app.api.v1.router import require_feature_access, router as api_v1_router
 from app.api.v1.whatsapp_router import whatsapp_router
 from app.services.whatsapp import whatsapp_scheduler
 
@@ -423,6 +423,49 @@ def ensure_schema_compatibility():
                     conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_inventory_salon_sku_idx ON inventory (salon_id, sku)"))
             except Exception as e_inv:
                 print(f"[Inventory SKU Migration Notice] {e_inv}")
+
+        # Geofence & staff live presence columns
+        dt_type_gf = "TIMESTAMP" if is_postgres else "DATETIME"
+        true_gf = "TRUE" if is_postgres else "1"
+        false_gf = "FALSE" if is_postgres else "0"
+        if "salons" in tables:
+            sl_gf_cols = [c["name"] for c in inspector.get_columns("salons")]
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("latitude", "FLOAT"),
+                    ("longitude", "FLOAT"),
+                    ("geofence_radius_meters", "INTEGER DEFAULT 100"),
+                    ("geofence_enabled", f"BOOLEAN DEFAULT {true_gf}"),
+                    ("addons_json", "TEXT DEFAULT '[]'"),
+                    ("feature_overrides_json", "TEXT DEFAULT '{}'"),
+                ]:
+                    if col_name not in sl_gf_cols:
+                        conn.execute(text(f"ALTER TABLE salons ADD COLUMN {'IF NOT EXISTS ' if is_postgres else ''}{col_name} {col_type}"))
+        if "branches" in tables:
+            br_gf_cols = [c["name"] for c in inspector.get_columns("branches")]
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("latitude", "FLOAT"),
+                    ("longitude", "FLOAT"),
+                    ("geofence_radius_meters", "INTEGER"),
+                    ("geofence_enabled", "BOOLEAN"),
+                ]:
+                    if col_name not in br_gf_cols:
+                        conn.execute(text(f"ALTER TABLE branches ADD COLUMN {'IF NOT EXISTS ' if is_postgres else ''}{col_name} {col_type}"))
+        if "staff" in tables:
+            st_gf_cols = [c["name"] for c in inspector.get_columns("staff")]
+            with engine.begin() as conn:
+                for col_name, col_type in [
+                    ("clocked_out_at", "VARCHAR(64) DEFAULT ''"),
+                    ("is_within_geofence", f"BOOLEAN DEFAULT {false_gf}"),
+                    ("last_latitude", "FLOAT"),
+                    ("last_longitude", "FLOAT"),
+                    ("last_distance_meters", "FLOAT"),
+                    ("last_seen_at", dt_type_gf),
+                    ("left_geofence_at", dt_type_gf),
+                ]:
+                    if col_name not in st_gf_cols:
+                        conn.execute(text(f"ALTER TABLE staff ADD COLUMN {'IF NOT EXISTS ' if is_postgres else ''}{col_name} {col_type}"))
     except Exception as e:
         print(f"[Schema Migration Notice] {e}")
 
@@ -462,7 +505,7 @@ def _resolve_expected_alembic_head() -> str:
                 return heads[0]
     except Exception:
         pass
-    return "0010_enterprise_billing_membership_loyalty_payroll"
+    return "0012_combined_packages_entitlements"
 
 
 EXPECTED_ALEMBIC_HEAD = _resolve_expected_alembic_head()
@@ -618,17 +661,17 @@ from app.api.v1.payroll_router import payroll_router
 app.include_router(api_v1_router)
 app.include_router(whatsapp_router)
 app.include_router(ai_router)
-app.include_router(insights_router)
-app.include_router(customer_router)
-app.include_router(appointment_router)
-app.include_router(inventory_router)
-app.include_router(assistant_router)
+app.include_router(insights_router, dependencies=[Depends(require_feature_access("ai_suite"))])
+app.include_router(customer_router, dependencies=[Depends(require_feature_access("ai_suite"))])
+app.include_router(appointment_router, dependencies=[Depends(require_feature_access("ai_suite"))])
+app.include_router(inventory_router, dependencies=[Depends(require_feature_access("ai_suite"))])
+app.include_router(assistant_router, dependencies=[Depends(require_feature_access("ai_suite"))])
 app.include_router(ai_receptionist_router)
-app.include_router(ai_marketing_router)
+app.include_router(ai_marketing_router, dependencies=[Depends(require_feature_access("ai_suite"))])
 app.include_router(style_studio_router)
-app.include_router(membership_router)
+app.include_router(membership_router, dependencies=[Depends(require_feature_access("memberships_loyalty"))])
 app.include_router(loyalty_router)
-app.include_router(payroll_router)
+app.include_router(payroll_router, dependencies=[Depends(require_feature_access("payroll_commissions"))])
 
 def _evaluate_health_payload() -> tuple[int, dict]:
     """Evaluate lightweight environment, DB identity, and connectivity status without exposing secrets."""

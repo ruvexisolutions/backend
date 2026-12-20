@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.v1.router import _utc_now, is_salon_operationally_entitled
+from app.core.entitlements import enforce_feature_or_403
 from app.core.models import SalonModel
 from app.services.style_studio.config import StyleStudioSettings, TRYITON_PRIVACY_DISCLOSURE
 from app.services.style_studio.face_style_catalog import (
@@ -58,6 +59,7 @@ def _resolve_entitled_salon(db: Session, salon_slug: str) -> SalonModel:
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="AI Style Studio is unavailable because this salon's 7-day trial or subscription has expired.",
         )
+    enforce_feature_or_403(salon, "style_studio", now=_utc_now())
     return salon
 
 

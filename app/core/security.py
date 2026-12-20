@@ -27,10 +27,13 @@ if not SECRET_KEY:
 
 ALGORITHM = "HS256"
 TOKEN_ISSUER = "ruvexi-api"
-ACCESS_TOKEN_EXPIRE_DAYS = 7
+try:
+    ACCESS_TOKEN_EXPIRE_DAYS = max(1, min(180, int(os.getenv("ACCESS_TOKEN_EXPIRE_DAYS", "30").strip())))
+except ValueError:
+    ACCESS_TOKEN_EXPIRE_DAYS = 30
 
 # Temporary compatibility window for pre-S1-01 RUVEXI tokens that lack an `iss` claim.
-# All pre-S1-01 tokens expire within ACCESS_TOKEN_EXPIRE_DAYS (7 days); sunset is 2026-12-07T00:00:00Z.
+# All pre-S1-01 tokens expire within the original 7-day window; sunset is 2026-12-07T00:00:00Z.
 DEFAULT_LEGACY_NO_ISS_SUNSET_UTC = "2026-12-07T00:00:00Z"
 
 

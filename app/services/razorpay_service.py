@@ -10,6 +10,11 @@ import hashlib
 import uuid
 from typing import Dict, Any, Optional
 from app.core.config import is_razorpay_live_rejected
+from app.core.entitlements import (
+    PLAN_PRICES_MONTHLY_INR,
+    get_plan_price_inr,
+    normalize_plan_id,
+)
 
 try:
     import razorpay
@@ -20,10 +25,7 @@ RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
 RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
 
-PLAN_PRICES_INR = {
-    "pro": 3499.0,
-    "enterprise": 8999.0,
-}
+PLAN_PRICES_INR = dict(PLAN_PRICES_MONTHLY_INR)
 
 class RazorpayService:
     """
@@ -41,28 +43,32 @@ class RazorpayService:
         else:
             self.client = None
 
-    def get_plan_price(self, plan: str) -> float:
-        return PLAN_PRICES_INR.get(plan.lower(), 3499.0)
+    def get_plan_price(self, plan: str, billing_cycle: str = "monthly") -> float:
+        return get_plan_price_inr(plan, billing_cycle=billing_cycle)
 
     def create_subscription_order(
         self,
         salon_id: str,
         salon_name: str,
         plan: str,
-        manager_email: Optional[str] = None
+        manager_email: Optional[str] = None,
+        billing_cycle: str = "monthly",
     ) -> Dict[str, Any]:
         """
         Creates a Razorpay order dedicated to a Ruvexi platform subscription.
         Amount is converted to paise for Razorpay.
         """
-        amount = self.get_plan_price(plan)
+        canonical_plan = normalize_plan_id(plan)
+        cycle = "annual" if str(billing_cycle or "").strip().lower() in ("annual", "yearly") else "monthly"
+        amount = self.get_plan_price(canonical_plan, billing_cycle=cycle)
         amount_in_paise = int(round(amount * 100))
         receipt = f"sub_{salon_id[:12]}_{uuid.uuid4().hex[:6]}"
 
         notes = {
             "salon_id": salon_id,
             "salon_name": salon_name,
-            "plan": plan.lower(),
+            "plan": canonical_plan,
+            "billing_cycle": cycle,
             "type": "Ruvexi_platform_subscription",
             "manager_email": manager_email or "",
         }

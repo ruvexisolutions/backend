@@ -45,11 +45,19 @@ class SalonModel(Base):
     # Billing Workflow Mode: 'receptionist' (Front Desk) or 'staff_self_billing' (Stylist self-billing)
     billing_mode = Column(String(32), default="receptionist")
 
-    # Subscription & 7-Day Free Trial
+    # Geofence & Staff Attendance Location Pin (default 100m radius)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    geofence_radius_meters = Column(Integer, default=100)
+    geofence_enabled = Column(Boolean, default=True)
+
+    # Subscription & 7-Day Free Trial (Combined Web + Mobile App Packages)
     trial_started_at = Column(DateTime, default=datetime.utcnow)
     trial_ends_at = Column(DateTime, nullable=True, default=lambda: datetime.utcnow() + timedelta(days=7))
     subscription_status = Column(String(32), default="trial") # 'trial', 'active', 'expired', 'suspended'
     subscription_plan = Column(String(64), default="free_trial")
+    addons_json = Column(Text, default="[]")
+    feature_overrides_json = Column(Text, default="{}")
 
     # Settlement Banking & Dynamic UPI (Per-Salon Configured Direct Payment)
     upi_id = Column(String(128), nullable=True)
@@ -85,7 +93,10 @@ class SalonModel(Base):
 
     def is_trial_active(self, now: Optional[datetime] = None) -> bool:
         from .config import is_subscription_gating_enabled
+        from .entitlements import has_full_access_override
 
+        if has_full_access_override(salon=self):
+            return True
         status_val = (self.subscription_status or "").strip().lower()
         if status_val == "suspended":
             return False
@@ -116,14 +127,24 @@ class SalonModel(Base):
 
     def to_dict(self):
         from .config import is_subscription_gating_enabled
+        from .entitlements import resolve_salon_entitlements
         from .security import decrypt_secret
         status_val = (self.subscription_status or "trial").strip().lower()
-        is_active = self.is_trial_active()
-        days_left = self.trial_days_left()
+        entitlements = resolve_salon_entitlements(self)
+        is_active = True if entitlements.get("fullAccessOverride") else self.is_trial_active()
+        days_left = 0 if entitlements.get("fullAccessOverride") else self.trial_days_left()
         effective_status = (
             "active"
-            if (not is_subscription_gating_enabled() and status_val != "suspended")
+            if (
+                entitlements.get("fullAccessOverride")
+                or (not is_subscription_gating_enabled() and status_val != "suspended")
+            )
             else (self.subscription_status or "trial")
+        )
+        effective_plan = (
+            "enterprise"
+            if entitlements.get("fullAccessOverride")
+            else (self.subscription_plan or "free_trial")
         )
 
         def mask_token(t: Optional[str]) -> Optional[str]:
@@ -180,7 +201,11 @@ class SalonModel(Base):
             "trialStartedAt": self.trial_started_at.isoformat() if self.trial_started_at else None,
             "trialEndsAt": self.trial_ends_at.isoformat() if self.trial_ends_at else None,
             "subscriptionStatus": effective_status,
-            "subscriptionPlan": self.subscription_plan or "free_trial",
+            "subscriptionPlan": effective_plan,
+            "fullAccessOverride": bool(entitlements.get("fullAccessOverride")),
+            "entitlements": entitlements,
+            "addons": entitlements.get("addons", []),
+            "featureOverrides": entitlements.get("featureOverrides", {}),
             "billingMode": (
                 "staff_self_billing"
                 if str(self.billing_mode or "").strip().lower() in ("staff_self_billing", "staff", "self_billing")
@@ -188,6 +213,10 @@ class SalonModel(Base):
             ),
             "isTrialActive": is_active,
             "trialDaysLeft": days_left,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "geofenceRadiusMeters": int(self.geofence_radius_meters or 100),
+            "geofenceEnabled": True if self.geofence_enabled is None else bool(self.geofence_enabled),
             "whatsapp": {
                 "status": self.whatsapp_status or "not_connected",
                 "displayNumber": self.whatsapp_display_number,
@@ -310,6 +339,11 @@ class BranchModel(Base):
     upi_enabled = Column(Boolean, default=False)
     # Optional per-branch billing mode override ('receptionist' | 'staff_self_billing')
     billing_mode = Column(String(32), nullable=True)
+    # Optional per-branch geofence pin & radius override
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    geofence_radius_meters = Column(Integer, nullable=True)
+    geofence_enabled = Column(Boolean, nullable=True)
 
     def to_dict(self):
         raw_bm = str(self.billing_mode or "").strip().lower()
@@ -334,6 +368,10 @@ class BranchModel(Base):
             "upiPayeeName": self.upi_payee_name or "",
             "upiEnabled": bool(self.upi_enabled and self.upi_id),
             "billingMode": branch_billing_mode,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "geofenceRadiusMeters": int(self.geofence_radius_meters) if self.geofence_radius_meters is not None else None,
+            "geofenceEnabled": self.geofence_enabled,
         }
 
 class CustomerModel(Base):
@@ -493,6 +531,13 @@ class StaffModel(Base):
     payout_upi = Column(String(128), default="")
     is_clocked_in = Column(Boolean, default=True)
     clocked_in_at = Column(String(64), default="")
+    clocked_out_at = Column(String(64), default="")
+    is_within_geofence = Column(Boolean, default=False)
+    last_latitude = Column(Float, nullable=True)
+    last_longitude = Column(Float, nullable=True)
+    last_distance_meters = Column(Float, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    left_geofence_at = Column(DateTime, nullable=True)
     today_earnings = Column(Float, default=0.0)
     today_commission = Column(Float, default=0.0)
     today_revenue = Column(Float, default=0.0)
@@ -525,6 +570,13 @@ class StaffModel(Base):
             "payoutUpi": self.payout_upi or "",
             "isClockedIn": self.is_clocked_in,
             "clockedInAt": self.clocked_in_at,
+            "clockedOutAt": self.clocked_out_at or "",
+            "isWithinGeofence": bool(self.is_within_geofence),
+            "lastLatitude": self.last_latitude,
+            "lastLongitude": self.last_longitude,
+            "lastDistanceMeters": round(float(self.last_distance_meters), 1) if self.last_distance_meters is not None else None,
+            "lastSeenAt": self.last_seen_at.isoformat() if self.last_seen_at else None,
+            "leftGeofenceAt": self.left_geofence_at.isoformat() if self.left_geofence_at else None,
             "todayEarnings": self.today_earnings,
             "todayCommission": self.today_commission,
             "todayRevenue": self.today_revenue,
@@ -2081,6 +2133,45 @@ class StaffPayoutModel(Base):
             "notes": self.notes or "",
             "createdByName": self.created_by_name or "Salon Manager",
             "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class StaffLocationLogModel(Base):
+    """Audit trail of staff geofence check-in, out-of-bounds exit, re-entry, check-out, and billing block events."""
+    __tablename__ = "staff_location_logs"
+    __table_args__ = (
+        Index("ix_stfloc_salon_created", "salon_id", "created_at"),
+    )
+
+    id = Column(String(64), primary_key=True, default=lambda: f"sloc_{uuid.uuid4().hex[:14]}")
+    salon_id = Column(String(64), ForeignKey("salons.id", ondelete="CASCADE"), nullable=False, index=True)
+    branch_id = Column(String(64), default="")
+    staff_id = Column(String(64), ForeignKey("staff.id", ondelete="CASCADE"), nullable=False, index=True)
+    staff_name = Column(String(128), nullable=False)
+    event_type = Column(String(32), nullable=False)  # check_in | out_of_bounds | re_entered | check_out | billing_blocked
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    distance_meters = Column(Float, nullable=True)
+    radius_meters = Column(Integer, nullable=True)
+    accuracy_meters = Column(Float, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    def to_dict(self):
+        ist_dt = self.created_at + timedelta(hours=5, minutes=30) if self.created_at else None
+        return {
+            "id": self.id,
+            "salonId": self.salon_id,
+            "branchId": self.branch_id or "",
+            "staffId": self.staff_id,
+            "staffName": self.staff_name,
+            "eventType": self.event_type,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "distanceMeters": round(float(self.distance_meters), 1) if self.distance_meters is not None else None,
+            "radiusMeters": self.radius_meters,
+            "accuracyMeters": round(float(self.accuracy_meters), 1) if self.accuracy_meters is not None else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "timeLabel": ist_dt.strftime("%I:%M %p") if ist_dt else "",
         }
 
 

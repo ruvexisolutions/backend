@@ -184,9 +184,9 @@ def _seed_inventory(db, seed_history_days: int = 0):
     db.add_all(entries)
     db.commit()
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_inv_owner_a", "salon_id": "sln_inv_a", "tok_ver": 1}),
-        "rec_a_tok": create_access_token({"sub": "usr_inv_rec_a", "salon_id": "sln_inv_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_inv_owner_b", "salon_id": "sln_inv_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_inv_owner_a", "salon_id": "sln_inv_a", "tv": 1}),
+        "rec_a_tok": create_access_token({"sub": "usr_inv_rec_a", "salon_id": "sln_inv_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_inv_owner_b", "salon_id": "sln_inv_b", "tv": 1}),
     }
 
 

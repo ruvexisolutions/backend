@@ -205,3 +205,82 @@ def test_outlookgood9_bootstrap_starts_clean_without_auto_seed(client, monkeypat
     assert boot_data["customers"] == []
     assert boot_data["appointments"] == []
     assert boot_data["invoices"] == []
+
+
+def test_auth_refresh_issues_sliding_token_and_respects_revocation(client, seed_test_data):
+    # Unauthenticated refresh must fail with 401
+    unauth = client.post("/api/v1/auth/refresh")
+    assert unauth.status_code == 401
+
+    old_token = seed_test_data["token_mgr_a"]
+    old_headers = {"Authorization": f"Bearer {old_token}"}
+
+    # Valid session refreshes to a working new token
+    refreshed = client.post("/api/v1/auth/refresh", headers=old_headers)
+    assert refreshed.status_code == 200
+    body = refreshed.json()
+    assert body["success"] is True
+    new_token = body["token"]
+    assert isinstance(new_token, str) and len(new_token) > 20
+    assert body["user"]["role"] == "SALON_MANAGER"
+
+    new_headers = {"Authorization": f"Bearer {new_token}"}
+    me = client.get("/api/v1/auth/me", headers=new_headers)
+    assert me.status_code == 200
+
+    # After logout-all (token_version bump), refresh must fail with 401
+    revoke = client.post("/api/v1/auth/logout-all", headers=new_headers)
+    assert revoke.status_code == 200
+    after_revoke = client.post("/api/v1/auth/refresh", headers=new_headers)
+    assert after_revoke.status_code == 401
+
+
+def test_owner_edit_customer_details_and_duplicate_phone(client, seed_test_data):
+    headers_mgr = {"Authorization": f"Bearer {seed_test_data['token_mgr_a']}"}
+    c1 = client.post(
+        "/api/v1/customers",
+        headers=headers_mgr,
+        json={"name": "Priya", "phone": "+91 9811111111", "email": "priya@test.com"},
+    )
+    assert c1.status_code == 200
+    cid1 = c1.json()["id"]
+
+    c2 = client.post(
+        "/api/v1/customers",
+        headers=headers_mgr,
+        json={"name": "Meera", "phone": "+91 9822222222"},
+    )
+    assert c2.status_code == 200
+
+    # Duplicate phone must return 409
+    dup = client.put(
+        f"/api/v1/customers/{cid1}",
+        headers=headers_mgr,
+        json={"phone": "+91 9822222222"},
+    )
+    assert dup.status_code == 409
+
+    # Owner edits details including dateOfBirth alias, tier, loyaltyPoints, email, notes
+    upd = client.put(
+        f"/api/v1/customers/{cid1}",
+        headers=headers_mgr,
+        json={
+            "name": "Priya Nair",
+            "phone": "+91 9833333333",
+            "email": "priya.nair@test.com",
+            "gender": "Female",
+            "dateOfBirth": "1996-05-14",
+            "vipTier": "Gold Member",
+            "loyaltyPoints": 250,
+            "formulaNotes": "Ammonia-free gloss",
+        },
+    )
+    assert upd.status_code == 200
+    data = upd.json()
+    assert data["name"] == "Priya Nair"
+    assert data["phone"] == "+91 9833333333"
+    assert data["email"] == "priya.nair@test.com"
+    assert data["birthday"] == "1996-05-14"
+    assert data["vipTier"] == "Gold Member"
+    assert data["loyaltyPoints"] == 250
+    assert data["formulaNotes"] == "Ammonia-free gloss"

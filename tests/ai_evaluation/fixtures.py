@@ -227,9 +227,9 @@ def seed_stage2_ecosystem(db) -> Dict[str, Any]:
     db.commit()
 
     return {
-        "owner_a_tok": create_access_token({"sub": owner_a.id, "salon_id": "sln_eval_a", "role": "OWNER", "token_version": 1}),
-        "mgr_a_tok": create_access_token({"sub": mgr_a_all.id, "salon_id": "sln_eval_a", "role": "SALON_MANAGER", "token_version": 1}),
-        "mgr_a1_tok": create_access_token({"sub": mgr_a1.id, "salon_id": "sln_eval_a", "role": "SALON_MANAGER", "branch_id": "br_eval_a1", "token_version": 1}),
-        "rec_a1_tok": create_access_token({"sub": rec_a1.id, "salon_id": "sln_eval_a", "role": "SALON_RECEPTIONIST", "branch_id": "br_eval_a1", "token_version": 1}),
-        "owner_b_tok": create_access_token({"sub": owner_b.id, "salon_id": "sln_eval_b", "role": "OWNER", "token_version": 1}),
+        "owner_a_tok": create_access_token({"sub": owner_a.id, "salon_id": "sln_eval_a", "role": "OWNER", "tv": 1}),
+        "mgr_a_tok": create_access_token({"sub": mgr_a_all.id, "salon_id": "sln_eval_a", "role": "SALON_MANAGER", "tv": 1}),
+        "mgr_a1_tok": create_access_token({"sub": mgr_a1.id, "salon_id": "sln_eval_a", "role": "SALON_MANAGER", "branch_id": "br_eval_a1", "tv": 1}),
+        "rec_a1_tok": create_access_token({"sub": rec_a1.id, "salon_id": "sln_eval_a", "role": "SALON_RECEPTIONIST", "branch_id": "br_eval_a1", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": owner_b.id, "salon_id": "sln_eval_b", "role": "OWNER", "tv": 1}),
     }

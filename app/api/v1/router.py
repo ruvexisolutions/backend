@@ -52,6 +52,20 @@ from app.core.models import (
     LoyaltyTransactionModel,
     StaffAttendanceLogModel,
     StaffPayoutModel,
+    StaffLocationLogModel,
+)
+from app.services.geofence_service import (
+    DEFAULT_GEOFENCE_RADIUS_METERS,
+    apply_location_ping,
+    assert_staff_can_bill_with_geofence,
+    evaluate_staff_presence,
+    parse_accuracy,
+    parse_lat_lng,
+    parse_radius_meters,
+    perform_staff_check_in,
+    perform_staff_check_out,
+    resolve_branch_for_staff,
+    resolve_geofence_config,
 )
 from app.services.crm_loyalty_service import (
     ensure_customer_loyalty_card_number,
@@ -80,6 +94,18 @@ from app.core.customer_filters import (
     is_team_member_contact,
     matches_team_identity,
     normalize_contact_phone,
+)
+from app.core.entitlements import (
+    ADDONS,
+    PLAN_ORDER,
+    PLANS,
+    enforce_feature_or_403,
+    enforce_plan_limit_or_403,
+    get_public_plans_catalog,
+    has_full_access_override,
+    is_feature_enabled,
+    normalize_plan_id,
+    resolve_salon_entitlements,
 )
 from app.services.razorpay_service import razorpay_service
 from app.services.whatsapp_service import whatsapp_service
@@ -675,8 +701,14 @@ def _utc_now() -> datetime:
     return datetime.utcnow()
 
 
-def is_salon_operationally_entitled(salon: SalonModel, now: Optional[datetime] = None) -> bool:
-    """Returns True when the salon has an active paid subscription or an unexpired 7-day trial (or when gating is bypassed)."""
+def is_salon_operationally_entitled(
+    salon: SalonModel,
+    now: Optional[datetime] = None,
+    user: Optional[UserModel] = None,
+) -> bool:
+    """Returns True when the salon has an active paid subscription, active trial, full-access override, or gating is bypassed."""
+    if has_full_access_override(salon=salon, user=user):
+        return True
     status_val = (salon.subscription_status or "").strip().lower()
     if status_val == "suspended":
         return False
@@ -689,22 +721,30 @@ def is_salon_operationally_entitled(salon: SalonModel, now: Optional[datetime] =
     return False
 
 
-def compute_salon_feature_flags(salon: SalonModel, now: Optional[datetime] = None) -> Dict[str, bool]:
-    """Computes effective server-side feature availability based on subscription state."""
+def compute_salon_feature_flags(
+    salon: SalonModel,
+    now: Optional[datetime] = None,
+    user: Optional[UserModel] = None,
+) -> Dict[str, bool]:
+    """Computes effective server-side feature availability from the combined packages matrix."""
     current = now or _utc_now()
-    entitled = is_salon_operationally_entitled(salon, now=current)
+    ent = resolve_salon_entitlements(salon, user=user, now=current)
+    features = ent["features"]
+    entitled = is_salon_operationally_entitled(salon, now=current, user=user)
     is_paid = (
-        (not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended")
+        ent.get("fullAccessOverride")
+        or (not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended")
         or (salon.subscription_status or "").strip().lower() == "active"
     )
     return {
-        "receptionist_pos": entitled,
-        "appointments": entitled,
-        "customer_crm": entitled,
-        "branch_management": is_paid,
-        "gst_tax_configuration": is_paid,
-        "whatsapp_custom_integration": is_paid,
-        "advanced_financial_reports": entitled,
+        **features,
+        # Legacy aliases kept for backward compatibility with existing clients
+        "receptionist_pos": bool(entitled and features.get("pos_billing", True)),
+        "customer_crm": bool(features.get("customers_crm", entitled)),
+        "branch_management": bool(is_paid and (ent["limits"].get("maxBranches") is None or ent["limits"].get("maxBranches", 0) > 1)),
+        "gst_tax_configuration": bool(is_paid),
+        "whatsapp_custom_integration": bool(is_paid and features.get("whatsapp_automation", False)),
+        "advanced_financial_reports": bool(features.get("full_reports_expenses", False)),
     }
 
 
@@ -727,7 +767,7 @@ def require_trial_or_active_subscription(
 ) -> tuple[UserModel, SalonModel]:
     """Enforces that the salon has an active paid plan or an unexpired 7-day trial."""
     user, salon = context
-    if is_master_admin_user(user):
+    if is_master_admin_user(user) or has_full_access_override(salon=salon, user=user):
         return user, salon
     status_val = (salon.subscription_status or "").strip().lower()
     if status_val == "suspended":
@@ -735,7 +775,7 @@ def require_trial_or_active_subscription(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="Workspace subscription is suspended. Please contact support or upgrade your plan."
         )
-    if not is_salon_operationally_entitled(salon, now=_utc_now()):
+    if not is_salon_operationally_entitled(salon, now=_utc_now(), user=user):
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="Your 7-day free trial has expired. Please upgrade to a paid Ruvexi plan to continue."
@@ -767,16 +807,16 @@ def require_operational_manager(
 def require_active_subscription(
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
 ) -> tuple[UserModel, SalonModel]:
-    """Enforces an active paid subscription (Pro or Enterprise) unless gating is temporarily bypassed."""
+    """Enforces an active paid subscription (Starter, Growth, or Enterprise) unless bypassed."""
     user, salon = context
-    if is_master_admin_user(user):
+    if is_master_admin_user(user) or has_full_access_override(salon=salon, user=user):
         return user, salon
     if not is_subscription_gating_enabled() and (salon.subscription_status or "").strip().lower() != "suspended":
         return user, salon
     if (salon.subscription_status or "").strip().lower() != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="This feature is locked during the 7-day free trial and requires an active paid subscription. Upgrade to Pro."
+            detail="This feature is locked during the 7-day free trial and requires an active paid subscription. Upgrade to Starter or Growth."
         )
     return user, salon
 
@@ -789,19 +829,14 @@ def require_paid_manager(
 
 
 def require_feature_access(feature_key: str):
-    """Dependency factory enforcing entitlement for a specific server-side feature flag."""
+    """Dependency factory enforcing entitlement for a specific combined-package feature."""
     def _dependency(
         context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription)
     ) -> tuple[UserModel, SalonModel]:
         user, salon = context
-        if is_master_admin_user(user):
+        if is_master_admin_user(user) or has_full_access_override(salon=salon, user=user):
             return user, salon
-        flags = compute_salon_feature_flags(salon, now=_utc_now())
-        if not flags.get(feature_key, False):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Feature '{feature_key}' is locked during the 7-day free trial. Upgrade to Pro."
-            )
+        enforce_feature_or_403(salon, feature_key, user=user, now=_utc_now())
         return user, salon
     return _dependency
 
@@ -1460,6 +1495,14 @@ def serialize_salon_for_role(
 ) -> Dict[str, Any]:
     """Strips manager-only banking, subscription, and WhatsApp config from non-manager responses."""
     data = salon.to_dict()
+    ent = resolve_salon_entitlements(salon, user=user, now=_utc_now())
+    data["entitlements"] = ent
+    data["fullAccessOverride"] = bool(ent.get("fullAccessOverride"))
+    if ent.get("fullAccessOverride"):
+        data["subscriptionStatus"] = "active"
+        data["subscriptionPlan"] = "enterprise"
+        data["isTrialActive"] = True
+        data["trialDaysLeft"] = 0
     if db is not None:
         eff_branch = branch_id or resolve_user_branch_id(user, salon.id, db)
         data["effectiveBillingMode"] = resolve_effective_billing_mode(salon, eff_branch, db)
@@ -1511,21 +1554,36 @@ def _attach_staff_system_roles(
     staff_list: List[StaffModel],
     user: UserModel,
 ) -> List[Dict[str, Any]]:
-    if not is_manager_or_admin(user):
-        return [serialize_staff_for_role(st, user) for st in staff_list]
-    users = db.query(UserModel).filter(UserModel.salon_id == salon_id).all()
-    role_by_email = {(u.email or "").strip().lower(): (u.role or "").upper() for u in users if u.email}
-    role_by_phone = {}
-    for u in users:
-        digits = "".join(c for c in (u.phone or "") if c.isdigit())
-        if len(digits) >= 10:
-            role_by_phone[digits[-10:]] = (u.role or "").upper()
+    salon = db.query(SalonModel).filter(SalonModel.id == salon_id).first()
+    branches = db.query(BranchModel).filter(BranchModel.salon_id == salon_id).all()
+    branch_map = {b.id: b for b in branches}
+    first_branch = sorted(branches, key=lambda b: b.created_at or datetime.min)[0] if branches else None
+    is_mgr = is_manager_or_admin(user)
+    role_by_email: Dict[str, str] = {}
+    role_by_phone: Dict[str, str] = {}
+    if is_mgr:
+        users = db.query(UserModel).filter(UserModel.salon_id == salon_id).all()
+        role_by_email = {(u.email or "").strip().lower(): (u.role or "").upper() for u in users if u.email}
+        for u in users:
+            digits = "".join(c for c in (u.phone or "") if c.isdigit())
+            if len(digits) >= 10:
+                role_by_phone[digits[-10:]] = (u.role or "").upper()
+
     out: List[Dict[str, Any]] = []
     for st in staff_list:
         em = (st.email or "").strip().lower()
         ph = "".join(c for c in (st.phone or "") if c.isdigit())
-        sys_role = role_by_email.get(em) or (role_by_phone.get(ph[-10:]) if len(ph) >= 10 else None) or ""
-        out.append(serialize_staff_for_role(st, user, linked_system_role=sys_role))
+        sys_role = (
+            (role_by_email.get(em) or (role_by_phone.get(ph[-10:]) if len(ph) >= 10 else None) or "")
+            if is_mgr
+            else None
+        )
+        row = serialize_staff_for_role(st, user, linked_system_role=sys_role)
+        if salon is not None:
+            br = branch_map.get(st.branch_id or "") or first_branch
+            gf_cfg = resolve_geofence_config(salon, br)
+            row.update(evaluate_staff_presence(st, gf_cfg))
+        out.append(row)
     return out
 
 
@@ -2025,6 +2083,33 @@ def get_current_user_me(
 ):
     user, salon = context
     return {
+        "user": serialize_user_effective(user, db=db, salon=salon),
+        "salon": serialize_salon_for_role(salon, user, db=db),
+    }
+
+
+@router.post("/auth/refresh", tags=["Auth"])
+def refresh_access_token(
+    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    db: Session = Depends(get_db),
+):
+    """Issues a fresh sliding-window JWT for an active, unrevoked session."""
+    user, salon = context
+    normalized_role = _normalize_user_role(user)
+    claims = {
+        "sub": user.id,
+        "email": user.email,
+        "name": user.name,
+        "role": normalized_role,
+        "salon_id": user.salon_id,
+        "tv": int(getattr(user, "token_version", 1) or 1),
+    }
+    if getattr(user, "branch_id", None):
+        claims["branch_id"] = user.branch_id
+    token = create_access_token(claims)
+    return {
+        "success": True,
+        "token": token,
         "user": serialize_user_effective(user, db=db, salon=salon),
         "salon": serialize_salon_for_role(salon, user, db=db),
     }
@@ -2979,31 +3064,43 @@ def accept_receptionist_invitation(
 
 
 # ============================================================================
-# Subscription & 7-Day Free Trial Management
+# Subscription & 7-Day Free Trial Management (Combined Web + App Packages)
 # ============================================================================
+@router.get("/subscription/plans", tags=["Subscription"])
+def get_subscription_plans():
+    """Public catalog of combined Website + Mobile App packages for landing, web & app."""
+    return get_public_plans_catalog()
+
+
 @router.get("/subscription/status", tags=["Subscription"])
 def get_subscription_status(
     context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
 ):
-    """Returns server-authoritative trial countdown and effective feature eligibility for the active salon."""
-    _, salon = context
+    """Returns server-authoritative trial countdown and effective combined-package entitlements."""
+    user, salon = context
     now = _utc_now()
+    ent = resolve_salon_entitlements(salon, user=user, now=now)
     gating_enabled = is_subscription_gating_enabled()
-    trial_active = salon.is_trial_active(now=now)
+    override = bool(ent.get("fullAccessOverride"))
+    trial_active = True if override else salon.is_trial_active(now=now)
     effective_end = salon.effective_trial_ends_at()
     raw_status = (salon.subscription_status or "trial").strip().lower()
-    if not gating_enabled and raw_status != "suspended":
+    if override or (not gating_enabled and raw_status != "suspended"):
         effective_status = "active"
         upgrade_eligible = False
     else:
         effective_status = "expired" if (raw_status == "trial" and not trial_active) else raw_status
-        upgrade_eligible = raw_status != "active"
+        upgrade_eligible = raw_status != "active" or ent["plan"] != "enterprise"
 
     return {
         "status": effective_status,
-        "plan": salon.subscription_plan or "free_trial",
+        "plan": "enterprise" if override else (salon.subscription_plan or "free_trial"),
+        "effectivePlan": ent["plan"],
+        "planName": ent["planName"],
+        "fullAccessOverride": override,
+        "isTrialPreview": bool(ent.get("isTrialPreview")),
         "isTrialActive": trial_active,
-        "trialDaysLeft": salon.trial_days_left(now=now),
+        "trialDaysLeft": 0 if override else salon.trial_days_left(now=now),
         "trialStartedAt": salon.trial_started_at.isoformat() if salon.trial_started_at else None,
         "trialEndsAt": effective_end.isoformat() if effective_end else None,
         "upgradeEligible": upgrade_eligible,
@@ -3011,7 +3108,10 @@ def get_subscription_status(
         "razorpayConfigured": razorpay_service.is_configured,
         "conciergeWhatsapp": os.getenv("PLATFORM_WHATSAPP_NUMBER", ""),
         "conciergeUpiId": os.getenv("PLATFORM_UPI_ID", ""),
-        "features": compute_salon_feature_flags(salon, now=now),
+        "limits": ent["limits"],
+        "addons": ent.get("addons", []),
+        "entitlements": ent,
+        "features": compute_salon_feature_flags(salon, now=now, user=user),
     }
 
 
@@ -3027,15 +3127,15 @@ def upgrade_subscription(
     salon = db.query(SalonModel).filter(SalonModel.id == target_salon_id).first()
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found")
-    plan = str(payload.get("plan") or "pro").lower()
+    plan = normalize_plan_id(payload.get("plan") or "growth")
     salon.subscription_status = "active"
-    salon.subscription_plan = plan if plan in ("pro", "enterprise") else "pro"
+    salon.subscription_plan = plan
     salon.trial_ends_at = None
     db.commit()
     db.refresh(salon)
     return {
         "success": True,
-        "message": f"Successfully activated {salon.subscription_plan.capitalize()} subscription for {salon.name}!",
+        "message": f"Successfully activated {PLANS[plan]['name']} subscription for {salon.name}!",
         "salon": salon.to_dict()
     }
 
@@ -3046,19 +3146,19 @@ def create_subscription_order(
     context: tuple[UserModel, SalonModel] = Depends(require_salon_manager)
 ):
     """
-    Creates a Razorpay checkout order strictly for Ruvexi Platform SaaS Subscriptions.
-    (Pro: ₹3,499/mo, Enterprise: ₹8,999/mo).
+    Creates a Razorpay checkout order strictly for Ruvexi combined Web + App subscriptions.
+    (Starter: ₹1,799/mo, Growth: ₹5,999/mo, Enterprise: ₹12,999/mo; annual up to -20%).
     """
     user, salon = context
-    plan = str(payload.get("plan", "pro")).lower()
-    if plan not in ("pro", "enterprise"):
-        plan = "pro"
+    plan = normalize_plan_id(payload.get("plan", "growth"))
+    billing_cycle = "annual" if str(payload.get("billingCycle") or payload.get("billing_cycle") or "monthly").strip().lower() in ("annual", "yearly") else "monthly"
 
     order_result = razorpay_service.create_subscription_order(
         salon_id=salon.id,
         salon_name=salon.name,
         plan=plan,
-        manager_email=user.email
+        manager_email=user.email,
+        billing_cycle=billing_cycle,
     )
 
     if not order_result.get("success"):
@@ -3075,6 +3175,7 @@ def create_subscription_order(
         "currency": "INR",
         "key_id": order_result["key_id"],
         "plan": plan,
+        "billingCycle": billing_cycle,
         "salon_name": salon.name,
         "manager_name": user.name,
         "manager_email": user.email,
@@ -3097,12 +3198,14 @@ def verify_subscription_payment(
     order_id = str(payload.get("razorpay_order_id", "")).strip()
     payment_id = str(payload.get("razorpay_payment_id", "")).strip()
     signature = str(payload.get("razorpay_signature", "")).strip()
-    plan = str(payload.get("plan", "pro")).strip().lower()
+    raw_plan = str(payload.get("plan", "growth")).strip().lower()
+    billing_cycle = "annual" if str(payload.get("billingCycle") or payload.get("billing_cycle") or "monthly").strip().lower() in ("annual", "yearly") else "monthly"
 
     if not order_id or not payment_id or not signature:
         raise HTTPException(status_code=400, detail="Missing razorpay_order_id, razorpay_payment_id, or razorpay_signature")
-    if plan not in ("pro", "enterprise"):
-        raise HTTPException(status_code=400, detail="Invalid subscription plan. Allowed: 'pro' or 'enterprise'.")
+    if raw_plan not in ("starter", "growth", "pro", "enterprise"):
+        raise HTTPException(status_code=400, detail="Invalid subscription plan. Allowed: 'starter', 'growth' (or legacy 'pro'), 'enterprise'.")
+    plan = normalize_plan_id(raw_plan)
 
     is_valid = razorpay_service.verify_payment_signature(order_id, payment_id, signature)
     if not is_valid:
@@ -3120,13 +3223,13 @@ def verify_subscription_payment(
             raise HTTPException(status_code=400, detail="Razorpay subscription payment is not captured.")
         if str(gw_payment.get("currency") or "").upper() != "INR":
             raise HTTPException(status_code=400, detail="Invalid subscription payment currency; expected INR.")
-        expected_paise = int(round(razorpay_service.get_plan_price(plan) * 100))
+        expected_paise = int(round(razorpay_service.get_plan_price(plan, billing_cycle=billing_cycle) * 100))
         if int(gw_payment.get("amount") or 0) != expected_paise:
             raise HTTPException(status_code=400, detail="Razorpay subscription amount does not match selected plan price.")
         gw_notes = gw_order.get("notes") or gw_payment.get("notes") or {}
         if str(gw_notes.get("salon_id") or "") != salon.id:
             raise HTTPException(status_code=403, detail="Razorpay subscription order does not belong to this salon.")
-        if gw_notes.get("plan") and str(gw_notes.get("plan")).lower() != plan:
+        if gw_notes.get("plan") and normalize_plan_id(gw_notes.get("plan")) != plan:
             raise HTTPException(status_code=400, detail="Razorpay subscription order plan mismatch.")
         if gw_notes.get("type") and str(gw_notes.get("type")) != "Ruvexi_platform_subscription":
             raise HTTPException(status_code=400, detail="Invalid Razorpay order type for subscription activation.")
@@ -3141,7 +3244,7 @@ def verify_subscription_payment(
 
     return {
         "success": True,
-        "message": f"Ruvexi {salon.subscription_plan.upper()} subscription activated successfully!",
+        "message": f"Ruvexi {PLANS[plan]['name']} subscription activated successfully!",
         "payment_id": payment_id,
         "salon": salon.to_dict()
     }
@@ -3172,11 +3275,12 @@ def update_salon(
         not is_subscription_gating_enabled()
         or (salon.subscription_status or "").strip().lower() == "active"
         or is_master_admin_user(user)
+        or has_full_access_override(salon=salon, user=user)
     )
     if not is_paid and ("gstin" in data or "autoGst" in data):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="GSTIN and tax customization is locked during the 7-day trial. Upgrade to Pro."
+            detail="GSTIN and tax customization is locked during the 7-day trial. Upgrade to Starter or Growth."
         )
 
     if "name" in data:
@@ -3197,7 +3301,20 @@ def update_salon(
     if "timing" in data: salon.timing = data["timing"]
     if "billingMode" in data or "billing_mode" in data:
         raw_mode = data.get("billingMode") if "billingMode" in data else data.get("billing_mode")
-        salon.billing_mode = normalize_billing_mode(raw_mode)
+        next_mode = normalize_billing_mode(raw_mode)
+        if next_mode != normalize_billing_mode(salon.billing_mode) and is_subscription_gating_enabled() and not has_full_access_override(salon=salon, user=user):
+            enforce_feature_or_403(salon, "dual_billing_modes", user=user, now=_utc_now())
+        salon.billing_mode = next_mode
+    if "latitude" in data or "longitude" in data:
+        lat_val, lng_val = parse_lat_lng(data.get("latitude"), data.get("longitude"), required=False)
+        salon.latitude = lat_val
+        salon.longitude = lng_val
+    if "geofenceRadiusMeters" in data or "geofence_radius_meters" in data:
+        raw_rad = data.get("geofenceRadiusMeters") if "geofenceRadiusMeters" in data else data.get("geofence_radius_meters")
+        salon.geofence_radius_meters = parse_radius_meters(raw_rad, default=DEFAULT_GEOFENCE_RADIUS_METERS)
+    if "geofenceEnabled" in data or "geofence_enabled" in data:
+        raw_ge = data.get("geofenceEnabled") if "geofenceEnabled" in data else data.get("geofence_enabled")
+        salon.geofence_enabled = bool(raw_ge)
     if "logoUrl" in data:
         raw_logo = str(data["logoUrl"] or "")
         if raw_logo.startswith("data:") and len(raw_logo) > 4_200_000:
@@ -3251,6 +3368,9 @@ def update_salon(
             main_branch.email = str(data["email"] or "").strip()
         if "chairs" in data:
             main_branch.chairs = int(data["chairs"])
+        if ("latitude" in data or "longitude" in data) and main_branch.latitude is None and main_branch.longitude is None:
+            main_branch.latitude = salon.latitude
+            main_branch.longitude = salon.longitude
 
     db.commit()
     db.refresh(salon)
@@ -3324,6 +3444,9 @@ def create_branch(
             detail="Branch-scoped managers cannot create new branches.",
         )
 
+    existing_branch_count = db.query(BranchModel).filter(BranchModel.salon_id == salon.id).count()
+    enforce_plan_limit_or_403(salon, user, "maxBranches", existing_branch_count, now=_utc_now())
+
     branch_code = (data.get("code") or "").strip().upper()
     if not branch_code:
         branch_code = f"BR_{uuid.uuid4().hex[:4].upper()}"
@@ -3351,6 +3474,16 @@ def create_branch(
     raw_bm = data.get("billingMode") if "billingMode" in data else data.get("billing_mode")
     if raw_bm is not None:
         branch.billing_mode = normalize_branch_billing_mode(raw_bm)
+    if "latitude" in data or "longitude" in data:
+        b_lat, b_lng = parse_lat_lng(data.get("latitude"), data.get("longitude"), required=False)
+        branch.latitude = b_lat
+        branch.longitude = b_lng
+    if "geofenceRadiusMeters" in data or "geofence_radius_meters" in data:
+        raw_rad = data.get("geofenceRadiusMeters") if "geofenceRadiusMeters" in data else data.get("geofence_radius_meters")
+        branch.geofence_radius_meters = None if (raw_rad is None or str(raw_rad).strip() == "") else parse_radius_meters(raw_rad)
+    if "geofenceEnabled" in data or "geofence_enabled" in data:
+        raw_ge = data.get("geofenceEnabled") if "geofenceEnabled" in data else data.get("geofence_enabled")
+        branch.geofence_enabled = None if raw_ge is None else bool(raw_ge)
     db.add(branch)
     db.commit()
     db.refresh(branch)
@@ -3400,6 +3533,15 @@ def update_branch(
             branch.upi_enabled = bool(v)
         elif k in ("billingMode", "billing_mode"):
             branch.billing_mode = normalize_branch_billing_mode(v)
+        elif k in ("geofenceRadiusMeters", "geofence_radius_meters"):
+            branch.geofence_radius_meters = None if (v is None or str(v).strip() == "") else parse_radius_meters(v)
+        elif k in ("geofenceEnabled", "geofence_enabled"):
+            branch.geofence_enabled = None if v is None else bool(v)
+
+    if "latitude" in data or "longitude" in data:
+        b_lat, b_lng = parse_lat_lng(data.get("latitude"), data.get("longitude"), required=False)
+        branch.latitude = b_lat
+        branch.longitude = b_lng
 
     db.commit()
     db.refresh(branch)
@@ -3831,16 +3973,27 @@ def update_customer(
                 )
 
     for k, v in data.items():
-        if k == "name": customer.name = v
-        elif k == "phone": customer.phone = v
-        elif k == "email": customer.email = v
-        elif k == "gender": customer.gender = v
-        elif k == "notes": customer.notes = v
-        elif k == "formulaNotes": customer.formula_notes = v
-        elif k == "preferredStaff": customer.preferred_staff = v
+        if k == "name":
+            cleaned = str(v or "").strip()
+            if cleaned:
+                customer.name = cleaned
+        elif k == "phone":
+            cleaned = str(v or "").strip()
+            if cleaned:
+                customer.phone = cleaned
+        elif k == "email":
+            customer.email = str(v or "").strip()
+        elif k == "gender":
+            customer.gender = str(v or "").strip()
+        elif k == "notes":
+            customer.notes = str(v or "")
+        elif k == "formulaNotes":
+            customer.formula_notes = str(v or "")
+        elif k == "preferredStaff":
+            customer.preferred_staff = str(v or "").strip()
         elif k == "vipTier":
             if is_manager_or_admin(user):
-                customer.vip_tier = v
+                customer.vip_tier = str(v or "").strip() or "Standard"
         elif k == "tags": customer.tags_json = json.dumps(v)
         elif k in ("totalSpend", "totalSpent"):
             if is_manager_or_admin(user):
@@ -3860,7 +4013,8 @@ def update_customer(
         elif k == "patchTestStatus": customer.patch_test_status = str(v)
         elif k == "patchTestDate": customer.patch_test_date = str(v)
         elif k == "rebookingCadenceDays": customer.rebooking_cadence_days = int(v or 28)
-        elif k == "birthday": customer.birthday = str(v)
+        elif k in ("birthday", "dateOfBirth", "dob"):
+            customer.birthday = str(v or "").strip()
         elif k == "lastService": customer.last_service = str(v)
 
     db.commit()
@@ -4213,6 +4367,150 @@ def get_staff(
     return _attach_staff_system_roles(db, salon.id, staff, user)
 
 
+@router.get("/staff/presence", tags=["Staff"])
+def get_staff_presence(
+    branch_id: Optional[str] = Query(None, alias="branchId"),
+    context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
+    db: Session = Depends(get_db),
+):
+    """Owner/manager live staff online/offline presence & recent geofence exit logs."""
+    user, salon = context
+    enforce_feature_or_403(salon, "staff_geofence", user=user, now=_utc_now())
+    effective_branch_id = resolve_authorized_branch_id(user, salon.id, branch_id, db)
+    staff_rows = db.query(StaffModel).filter(StaffModel.salon_id == salon.id).all()
+    staff_rows = filter_branch_scoped_records(staff_rows, effective_branch_id)
+    enriched = _attach_staff_system_roles(db, salon.id, staff_rows, user)
+
+    target_br = resolve_branch_for_staff(db, salon.id, effective_branch_id)
+    gf_cfg = resolve_geofence_config(salon, target_br)
+
+    logs_q = db.query(StaffLocationLogModel).filter(
+        StaffLocationLogModel.salon_id == salon.id,
+        StaffLocationLogModel.created_at >= datetime.utcnow() - timedelta(hours=24),
+    )
+    if effective_branch_id:
+        logs_q = logs_q.filter(StaffLocationLogModel.branch_id == effective_branch_id)
+    recent_logs = logs_q.order_by(StaffLocationLogModel.created_at.desc()).limit(50).all()
+
+    online_count = sum(1 for s in enriched if s.get("isOnline"))
+    out_of_bounds_count = sum(1 for s in enriched if s.get("outOfBounds"))
+    return {
+        "geofence": gf_cfg,
+        "onlineCount": online_count,
+        "offlineCount": len(enriched) - online_count,
+        "outOfBoundsCount": out_of_bounds_count,
+        "staff": enriched,
+        "events": [ev.to_dict() for ev in recent_logs],
+    }
+
+
+@router.get("/staff/me/geofence-status", tags=["Staff"])
+def get_my_geofence_status(
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """Returns the caller's own check-in, geofence distance, and billing eligibility."""
+    user, salon = context
+    linked_st = resolve_linked_staff_record(db, user, salon.id)
+    if not linked_st:
+        br = resolve_branch_for_staff(db, salon.id, getattr(user, "branch_id", None))
+        return {
+            "linkedStaff": False,
+            "geofence": resolve_geofence_config(salon, br),
+            "isClockedIn": False,
+            "isOnline": not is_staff_user(user),
+            "canBillNow": not is_staff_user(user),
+            "presenceReason": "No staff profile linked to this account." if is_staff_user(user) else "",
+        }
+    br = resolve_branch_for_staff(db, salon.id, linked_st.branch_id or getattr(user, "branch_id", None))
+    gf_cfg = resolve_geofence_config(salon, br)
+    presence = evaluate_staff_presence(linked_st, gf_cfg)
+    return {
+        "linkedStaff": True,
+        "staffId": linked_st.id,
+        "staffName": linked_st.name,
+        "clockedInAt": linked_st.clocked_in_at or "",
+        "clockedOutAt": linked_st.clocked_out_at or "",
+        "geofence": gf_cfg,
+        **presence,
+    }
+
+
+@router.post("/staff/me/check-in", tags=["Staff"])
+def staff_geofence_check_in(
+    payload: Dict[str, Any] = Body(default={}),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """Checks in the authenticated staff member after verifying GPS radius."""
+    user, salon = context
+    linked_st = resolve_linked_staff_record(db, user, salon.id)
+    if not linked_st:
+        raise HTTPException(status_code=404, detail="No staff profile linked to your login.")
+    lat, lng = parse_lat_lng(payload.get("latitude"), payload.get("longitude"), required=False)
+    acc = parse_accuracy(payload.get("accuracyMeters") if "accuracyMeters" in payload else payload.get("accuracy"))
+    br = resolve_branch_for_staff(db, salon.id, linked_st.branch_id or getattr(user, "branch_id", None))
+    bypass = is_manager_or_admin(user)
+    gf_cfg = perform_staff_check_in(db, salon, br, linked_st, user.id, lat, lng, acc, bypass_geofence=bypass)
+    db.commit()
+    db.refresh(linked_st)
+    return {
+        "staff": _attach_staff_system_roles(db, salon.id, [linked_st], user)[0],
+        "geofence": gf_cfg,
+        **evaluate_staff_presence(linked_st, gf_cfg),
+    }
+
+
+@router.post("/staff/me/location-ping", tags=["Staff"])
+def staff_location_ping(
+    payload: Dict[str, Any] = Body(...),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """Updates staff member's live GPS location; flags offline & leftGeofenceAt if outside radius."""
+    user, salon = context
+    linked_st = resolve_linked_staff_record(db, user, salon.id)
+    if not linked_st:
+        raise HTTPException(status_code=404, detail="No staff profile linked to your login.")
+    lat, lng = parse_lat_lng(payload.get("latitude"), payload.get("longitude"), required=True)
+    acc = parse_accuracy(payload.get("accuracyMeters") if "accuracyMeters" in payload else payload.get("accuracy"))
+    br = resolve_branch_for_staff(db, salon.id, linked_st.branch_id or getattr(user, "branch_id", None))
+    is_inside, dist_m, gf_cfg = apply_location_ping(db, salon, br, linked_st, lat, lng, acc)
+    db.commit()
+    db.refresh(linked_st)
+    return {
+        "isInside": is_inside,
+        "distanceMeters": dist_m,
+        "geofence": gf_cfg,
+        "staff": _attach_staff_system_roles(db, salon.id, [linked_st], user)[0],
+        **evaluate_staff_presence(linked_st, gf_cfg),
+    }
+
+
+@router.post("/staff/me/check-out", tags=["Staff"])
+def staff_geofence_check_out(
+    payload: Dict[str, Any] = Body(default={}),
+    context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
+    db: Session = Depends(get_db),
+):
+    """Checks out the authenticated staff member and calculates shift hours worked."""
+    user, salon = context
+    linked_st = resolve_linked_staff_record(db, user, salon.id)
+    if not linked_st:
+        raise HTTPException(status_code=404, detail="No staff profile linked to your login.")
+    lat, lng = parse_lat_lng(payload.get("latitude"), payload.get("longitude"), required=False)
+    acc = parse_accuracy(payload.get("accuracyMeters") if "accuracyMeters" in payload else payload.get("accuracy"))
+    br = resolve_branch_for_staff(db, salon.id, linked_st.branch_id or getattr(user, "branch_id", None))
+    gf_cfg = perform_staff_check_out(db, salon, br, linked_st, user.id, lat, lng, acc)
+    db.commit()
+    db.refresh(linked_st)
+    return {
+        "staff": _attach_staff_system_roles(db, salon.id, [linked_st], user)[0],
+        "geofence": gf_cfg,
+        **evaluate_staff_presence(linked_st, gf_cfg),
+    }
+
+
 @router.post("/staff", tags=["Staff"])
 def create_staff(
     data: Dict[str, Any] = Body(...),
@@ -4220,6 +4518,8 @@ def create_staff(
     db: Session = Depends(get_db)
 ):
     user, salon = context
+    existing_staff_count = db.query(StaffModel).filter(StaffModel.salon_id == salon.id).count()
+    enforce_plan_limit_or_403(salon, user, "maxStaff", existing_staff_count, now=_utc_now())
     effective_branch_id = resolve_write_branch_id(
         user, salon.id, data.get("branchId") or data.get("branch_id"), db, fallback=""
     )
@@ -4438,6 +4738,7 @@ def update_staff(
 @router.post("/staff/{staff_id}/toggle-clock", tags=["Staff"])
 def toggle_clock(
     staff_id: str,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
 ):
@@ -4457,48 +4758,19 @@ def toggle_clock(
                 detail="You can only clock in or out of your own staff profile.",
             )
 
+    body = payload if isinstance(payload, dict) else {}
+    lat, lng = parse_lat_lng(body.get("latitude"), body.get("longitude"), required=False)
+    acc = parse_accuracy(body.get("accuracyMeters") if "accuracyMeters" in body else body.get("accuracy"))
+    br = resolve_branch_for_staff(db, salon.id, member.branch_id or getattr(user, "branch_id", None))
     next_state = not member.is_clocked_in
-    ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
-    time_label = ist_now.strftime("%I:%M %p")
-    today_iso = ist_now.strftime("%Y-%m-%d")
-    member.is_clocked_in = next_state
-    member.status = "clocked_in" if next_state else "clocked_out"
-    member.clocked_in_at = time_label if next_state else ""
 
-    att_log = (
-        db.query(StaffAttendanceLogModel)
-        .filter(
-            StaffAttendanceLogModel.salon_id == salon.id,
-            StaffAttendanceLogModel.staff_id == member.id,
-            StaffAttendanceLogModel.work_date == today_iso,
+    if next_state:
+        perform_staff_check_in(
+            db, salon, br, member, user.id, lat, lng, acc,
+            bypass_geofence=is_manager_or_admin(user),
         )
-        .first()
-    )
-    if not att_log:
-        att_log = StaffAttendanceLogModel(
-            id=f"att_{uuid.uuid4().hex[:14]}",
-            salon_id=salon.id,
-            branch_id=member.branch_id or "",
-            staff_id=member.id,
-            staff_name=member.name,
-            work_date=today_iso,
-            status="present",
-            clock_in_at=time_label if next_state else "",
-            clock_out_at="" if next_state else time_label,
-            hours_worked=8.0,
-            marked_by_user_id=user.id,
-            created_at=datetime.utcnow(),
-        )
-        db.add(att_log)
     else:
-        # Preserve manager-marked statuses (absent, leave, half_day, holiday) on self toggle-clock
-        if (att_log.status or "").lower() not in ("absent", "leave", "half_day", "holiday"):
-            att_log.status = "present"
-        if next_state:
-            att_log.clock_in_at = att_log.clock_in_at or time_label
-            att_log.clock_out_at = ""
-        else:
-            att_log.clock_out_at = time_label
+        perform_staff_check_out(db, salon, br, member, user.id, lat, lng, acc)
 
     db.commit()
     db.refresh(member)
@@ -5424,6 +5696,10 @@ def create_invoice(
     )
     staff_caller = assert_billing_mode_allows_caller(user, salon, effective_branch_id, db)
     if staff_caller:
+        staff_branch = resolve_branch_for_staff(
+            db, salon_id, effective_branch_id or staff_caller.branch_id
+        )
+        assert_staff_can_bill_with_geofence(db, salon, staff_branch, staff_caller, data)
         req_apt_id = str(data.get("appointmentId") or "").strip()
         if req_apt_id:
             apt_chk = db.query(AppointmentModel).filter(
@@ -9205,7 +9481,7 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
             # 1. Ruvexi Platform SaaS Subscription Auto-Activation
             if notes.get("type") == "Ruvexi_platform_subscription":
                 salon_id = notes.get("salon_id")
-                plan = notes.get("plan", "pro")
+                plan = normalize_plan_id(notes.get("plan") or "growth")
                 if salon_id:
                     target_salon = db.query(SalonModel).filter(SalonModel.id == salon_id).first()
                     if target_salon:
@@ -9354,10 +9630,11 @@ async def configure_whatsapp_manual(
     Validates credentials with Meta Graph API before activating.
     Trial accounts are prohibited from configuring external integrations.
     """
-    _, salon = context
+    user, salon = context
+    enforce_feature_or_403(salon, "whatsapp_automation", user=user, now=_utc_now())
 
     # Check trial restriction: WhatsApp credentials locked during trial when gating is enabled
-    if is_subscription_gating_enabled() and salon.subscription_status == "trial":
+    if is_subscription_gating_enabled() and salon.subscription_status == "trial" and not has_full_access_override(salon=salon, user=user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Pro."
@@ -9488,13 +9765,14 @@ async def handle_whatsapp_embedded_signup(
     db: Session = Depends(get_db)
 ):
     """Official Meta Embedded Signup OAuth Callback for verified WhatsApp sender."""
-    _, salon = context
+    user, salon = context
+    enforce_feature_or_403(salon, "whatsapp_automation", user=user, now=_utc_now())
 
     # Check trial restriction: WhatsApp credentials locked during trial when gating is enabled
-    if is_subscription_gating_enabled() and salon.subscription_status == "trial":
+    if is_subscription_gating_enabled() and salon.subscription_status == "trial" and not has_full_access_override(salon=salon, user=user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Pro."
+            detail="Custom WhatsApp Cloud API connection requires an active subscription. Upgrade to Growth."
         )
 
     code = str(data.get("code") or "").strip()
@@ -9597,6 +9875,7 @@ async def send_whatsapp_bill(
     Prevents duplicate messages via idempotency.
     """
     user, salon = context
+    enforce_feature_or_403(salon, "whatsapp_automation", user=user, now=_utc_now())
     eff_b = resolve_user_branch_id(user, salon.id, db)
     assert_billing_mode_allows_caller(user, salon, eff_b, db)
     to_phone = str(data.get("customerPhone") or data.get("to_phone") or data.get("phone") or "")
@@ -9700,7 +9979,8 @@ async def send_whatsapp_appointment_reminder(
     db: Session = Depends(get_db)
 ):
     """Sends appointment booking confirmation / reminder via WhatsApp from the salon's verified number."""
-    _, salon = context
+    user, salon = context
+    enforce_feature_or_403(salon, "whatsapp_automation", user=user, now=_utc_now())
     to_phone = str(data.get("customerPhone") or data.get("to_phone") or data.get("phone") or "")
     customer_name = str(data.get("customerName") or data.get("customer_name") or "Valued Client")
     service_name = str(data.get("serviceName") or data.get("service_name") or "Salon Service")
@@ -9770,7 +10050,8 @@ async def send_whatsapp_campaign(
     db: Session = Depends(get_db)
 ):
     """Sends CRM retention messages via WhatsApp Cloud API from the salon's verified number."""
-    _, salon = context
+    user, salon = context
+    enforce_feature_or_403(salon, "whatsapp_automation", user=user, now=_utc_now())
     to_phone = str(data.get("customerPhone") or data.get("targetPhone") or data.get("to_phone") or "")
     customer_name = str(data.get("customerName") or data.get("customer_name") or "Valued Client")
     raw_msg = str(data.get("message") or "")
@@ -9855,6 +10136,7 @@ def generate_ai_content(
     from app.services.ai.schemas import AIFeature, AIProviderError
 
     user, salon = context
+    enforce_feature_or_403(salon, "ai_suite", user=user, now=_utc_now())
     prompt = str(payload.get("prompt") or "").strip()
     if not prompt or len(prompt) > 8000:
         raise HTTPException(status_code=400, detail="Valid prompt under 8,000 characters is required.")
@@ -10666,10 +10948,48 @@ def admin_mark_salon_paid(
     salon = db.query(SalonModel).filter(SalonModel.id == salon_id).first()
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found")
-    plan = str(payload.get("plan") or salon.subscription_plan or "pro").lower()
+    plan = normalize_plan_id(payload.get("plan") or salon.subscription_plan or "growth")
     salon.subscription_status = "active"
-    salon.subscription_plan = plan if plan in ("pro", "enterprise") else "pro"
+    salon.subscription_plan = plan
     salon.trial_ends_at = None
+    db.commit()
+    db.refresh(salon)
+    return {"success": True, "salon": salon.to_dict()}
+
+
+@router.post("/admin/salons/{salon_id}/set-entitlements", tags=["MasterAdmin"])
+def admin_set_salon_entitlements(
+    salon_id: str,
+    payload: Dict[str, Any] = Body(...),
+    context: tuple[UserModel, SalonModel] = Depends(require_master_admin),
+    db: Session = Depends(get_db),
+):
+    """Master Admin endpoint to assign combined package tier, add-ons, and feature overrides."""
+    salon = db.query(SalonModel).filter(SalonModel.id == salon_id).first()
+    if not salon:
+        raise HTTPException(status_code=404, detail="Salon not found")
+
+    if "plan" in payload and payload["plan"] is not None:
+        raw_plan = str(payload["plan"]).strip().lower()
+        if raw_plan in ("free_trial", "trial"):
+            salon.subscription_plan = "free_trial"
+        else:
+            salon.subscription_plan = normalize_plan_id(raw_plan)
+            salon.subscription_status = "active"
+            salon.trial_ends_at = None
+
+    if "addons" in payload and isinstance(payload["addons"], list):
+        clean_addons = [str(a).strip() for a in payload["addons"] if str(a).strip() in ADDONS]
+        salon.addons_json = json.dumps(sorted(set(clean_addons)))
+
+    if "featureOverrides" in payload and isinstance(payload["featureOverrides"], dict):
+        clean_overrides = {
+            str(k).strip(): bool(v)
+            for k, v in payload["featureOverrides"].items()
+            if isinstance(v, bool)
+        }
+        salon.feature_overrides_json = json.dumps(clean_overrides)
+
     db.commit()
     db.refresh(salon)
     return {"success": True, "salon": salon.to_dict()}
@@ -10682,7 +11002,7 @@ def admin_set_salon_status(
     context: tuple[UserModel, SalonModel] = Depends(require_master_admin),
     db: Session = Depends(get_db)
 ):
-    """Master Admin manual override to activate Pro/Enterprise, extend trials, or suspend non-paying salons."""
+    """Master Admin manual override to activate Starter/Growth/Enterprise, extend trials, or suspend non-paying salons."""
     salon = db.query(SalonModel).filter(SalonModel.id == salon_id).first()
     if not salon:
         raise HTTPException(status_code=404, detail="Salon not found")
@@ -10693,8 +11013,8 @@ def admin_set_salon_status(
 
     salon.subscription_status = next_status
     if next_status == "active":
-        plan = str(payload.get("plan") or salon.subscription_plan or "pro").lower()
-        salon.subscription_plan = plan if plan in ("pro", "enterprise") else "pro"
+        plan = normalize_plan_id(payload.get("plan") or salon.subscription_plan or "growth")
+        salon.subscription_plan = plan
         salon.trial_ends_at = None
     elif next_status == "trial":
         trial_days = max(1, min(90, int(payload.get("trialDays") or 7)))

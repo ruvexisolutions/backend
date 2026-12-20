@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.router import get_current_user_and_salon, is_manager_or_admin, resolve_authorized_branch_id
 from app.core.database import get_db
+from app.core.entitlements import enforce_feature_or_403
 from app.core.models import SalonModel, UserModel
 from app.services.ai.config import AISettings
 from app.services.ai.registry import AIProviderRegistry
@@ -36,6 +37,7 @@ def list_ai_usage(
 ):
     """Returns tenant-scoped AI usage records for authorized salon managers/owners."""
     user, salon = context
+    enforce_feature_or_403(salon, "ai_suite", user=user)
     if not is_manager_or_admin(user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -60,6 +62,7 @@ def get_ai_usage_summary(
 ):
     """Returns tenant-scoped AI usage and cost summary for authorized salon managers/owners."""
     user, salon = context
+    enforce_feature_or_403(salon, "ai_suite", user=user)
     if not is_manager_or_admin(user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

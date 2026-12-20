@@ -299,10 +299,10 @@ def _seed(db):
 
     db.commit()
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_ci_owner_a", "salon_id": "sln_ci_a", "tok_ver": 1}),
-        "mgr_b1_tok": create_access_token({"sub": "usr_ci_mgr_b1", "salon_id": "sln_ci_a", "tok_ver": 1}),
-        "rec_a_tok": create_access_token({"sub": "usr_ci_rec_a", "salon_id": "sln_ci_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_ci_owner_b", "salon_id": "sln_ci_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_ci_owner_a", "salon_id": "sln_ci_a", "tv": 1}),
+        "mgr_b1_tok": create_access_token({"sub": "usr_ci_mgr_b1", "salon_id": "sln_ci_a", "tv": 1}),
+        "rec_a_tok": create_access_token({"sub": "usr_ci_rec_a", "salon_id": "sln_ci_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_ci_owner_b", "salon_id": "sln_ci_b", "tv": 1}),
     }
 
 

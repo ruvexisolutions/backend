@@ -153,12 +153,12 @@ def _seed_assistant_salon(db):
     db.commit()
 
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_ast_owner_a", "salon_id": "sln_ast_a", "tok_ver": 1}),
-        "owner_a2_tok": create_access_token({"sub": "usr_ast_owner_a2", "salon_id": "sln_ast_a", "tok_ver": 1}),
-        "mgr_b1_tok": create_access_token({"sub": "usr_ast_mgr_b1", "salon_id": "sln_ast_a", "tok_ver": 1}),
-        "rec_a_tok": create_access_token({"sub": "usr_ast_rec_a", "salon_id": "sln_ast_a", "tok_ver": 1}),
-        "master_tok": create_access_token({"sub": "usr_ast_master", "salon_id": "sln_ast_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_ast_owner_b", "salon_id": "sln_ast_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_ast_owner_a", "salon_id": "sln_ast_a", "tv": 1}),
+        "owner_a2_tok": create_access_token({"sub": "usr_ast_owner_a2", "salon_id": "sln_ast_a", "tv": 1}),
+        "mgr_b1_tok": create_access_token({"sub": "usr_ast_mgr_b1", "salon_id": "sln_ast_a", "tv": 1}),
+        "rec_a_tok": create_access_token({"sub": "usr_ast_rec_a", "salon_id": "sln_ast_a", "tv": 1}),
+        "master_tok": create_access_token({"sub": "usr_ast_master", "salon_id": "sln_ast_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_ast_owner_b", "salon_id": "sln_ast_b", "tv": 1}),
     }
 
 

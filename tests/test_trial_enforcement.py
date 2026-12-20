@@ -147,14 +147,19 @@ def test_seven_day_trial_restrictions_and_master_admin_upgrade(client, db_sessio
     assert repeat_res.status_code == 200
     db_session.refresh(salon_a)
     assert salon_a.subscription_status == "active"
-    assert salon_a.subscription_plan == "pro"
+    assert salon_a.subscription_plan == "growth"
     assert salon_a.trial_ends_at is None
 
-    # 7. After upgrade, branch creation and GSTIN configuration succeed and status reflects all features enabled
+    # 7. After upgrade to Growth (legacy 'pro'), branch creation, GSTIN, WhatsApp, and AI succeed; Enterprise extras remain gated
     post_status = client.get("/api/v1/subscription/status", headers=headers_mgr_a).json()
     assert post_status["status"] == "active"
-    assert post_status["upgradeEligible"] is False
-    assert all(post_status["features"].values())
+    assert post_status["effectivePlan"] == "growth"
+    assert post_status["upgradeEligible"] is True
+    assert post_status["features"]["ai_suite"] is True
+    assert post_status["features"]["branch_management"] is True
+    assert post_status["features"]["gst_tax_configuration"] is True
+    assert post_status["features"]["whatsapp_custom_integration"] is True
+    assert post_status["features"]["style_studio"] is False
 
     post_upgrade_branch = client.post(
         "/api/v1/branches",

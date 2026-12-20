@@ -230,10 +230,10 @@ def _seed_appointments(db, seed_history_days: int = 0):
     db.add_all(appts)
     db.commit()
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_ai_owner_a", "salon_id": "sln_ai_a", "tok_ver": 1}),
-        "mgr_b1_tok": create_access_token({"sub": "usr_ai_mgr_b1", "salon_id": "sln_ai_a", "tok_ver": 1}),
-        "rec_a_tok": create_access_token({"sub": "usr_ai_rec_a", "salon_id": "sln_ai_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_ai_owner_b", "salon_id": "sln_ai_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_ai_owner_a", "salon_id": "sln_ai_a", "tv": 1}),
+        "mgr_b1_tok": create_access_token({"sub": "usr_ai_mgr_b1", "salon_id": "sln_ai_a", "tv": 1}),
+        "rec_a_tok": create_access_token({"sub": "usr_ai_rec_a", "salon_id": "sln_ai_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_ai_owner_b", "salon_id": "sln_ai_b", "tv": 1}),
         "today_str": today_str,
         "yesterday_str": yesterday_str,
         "tomorrow_str": tomorrow_str,

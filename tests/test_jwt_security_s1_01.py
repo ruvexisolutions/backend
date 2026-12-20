@@ -124,6 +124,7 @@ def test_8_forged_master_admin_role_claim_cannot_escalate(client, seed_test_data
         "sub": seed_test_data["rec_a"].id,
         "role": "MASTER_ADMIN",
         "salon_id": seed_test_data["salon_a"].id,
+        "tv": int(getattr(seed_test_data["rec_a"], "token_version", 1) or 1),
     })
     headers = {"Authorization": f"Bearer {forged_role_token}"}
     me_resp = client.get("/api/v1/auth/me", headers=headers)

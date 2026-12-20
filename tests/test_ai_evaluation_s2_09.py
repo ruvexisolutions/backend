@@ -402,8 +402,8 @@ class TestCrossModuleE2EScenariosS209:
         toks = seed_stage2_ecosystem(db)
         captured_otps: list[str] = []
 
-        import app.api.v1.router as router_mod
-        monkeypatch.setattr(router_mod, "send_otp_email", lambda email, otp, **kw: captured_otps.append(otp) or True)
+        import app.services.email_service as email_svc_mod
+        monkeypatch.setattr(email_svc_mod, "send_otp_email", lambda email, name, otp, **kw: captured_otps.append(otp) or True)
 
         def override_db():
             s = Session()

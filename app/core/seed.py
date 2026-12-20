@@ -255,11 +255,13 @@ def wipe_all_data(db: Session) -> dict:
         LoyaltyConfigModel,
         LoyaltyTransactionModel,
         StaffAttendanceLogModel,
+    StaffLocationLogModel,
         StaffPayoutModel,
     )
     counts = {}
     models_in_order = [
         ("staff_payouts", StaffPayoutModel),
+        ("staff_location_logs", StaffLocationLogModel),
         ("staff_attendance_logs", StaffAttendanceLogModel),
         ("loyalty_transactions", LoyaltyTransactionModel),
         ("loyalty_configs", LoyaltyConfigModel),

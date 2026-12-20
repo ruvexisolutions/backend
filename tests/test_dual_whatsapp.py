@@ -99,7 +99,7 @@ def _seed_salon_and_owner(db, salon_id: str, name: str, email: str, phone: str, 
     db.add(salon)
     db.add(user)
     db.commit()
-    token = create_access_token({"sub": user.id, "salon_id": salon.id, "role": user.role})
+    token = create_access_token({"sub": user.id, "salon_id": salon.id, "role": user.role, "tv": int(getattr(user, "token_version", 1) or 1)})
     return salon, user, {"Authorization": f"Bearer {token}"}
 
 

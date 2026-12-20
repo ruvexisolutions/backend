@@ -181,10 +181,10 @@ def _seed_marketing_salons(db):
     db.commit()
 
     return {
-        "owner_a_tok": create_access_token({"sub": "usr_mkt_own_a", "salon_id": "sln_mkt_a", "tok_ver": 1}),
-        "mgr_a1_tok": create_access_token({"sub": "usr_mkt_mgr_a1", "salon_id": "sln_mkt_a", "tok_ver": 1}),
-        "rec_a1_tok": create_access_token({"sub": "usr_mkt_rec_a1", "salon_id": "sln_mkt_a", "tok_ver": 1}),
-        "owner_b_tok": create_access_token({"sub": "usr_mkt_own_b", "salon_id": "sln_mkt_b", "tok_ver": 1}),
+        "owner_a_tok": create_access_token({"sub": "usr_mkt_own_a", "salon_id": "sln_mkt_a", "tv": 1}),
+        "mgr_a1_tok": create_access_token({"sub": "usr_mkt_mgr_a1", "salon_id": "sln_mkt_a", "tv": 1}),
+        "rec_a1_tok": create_access_token({"sub": "usr_mkt_rec_a1", "salon_id": "sln_mkt_a", "tv": 1}),
+        "owner_b_tok": create_access_token({"sub": "usr_mkt_own_b", "salon_id": "sln_mkt_b", "tv": 1}),
     }
 
 
