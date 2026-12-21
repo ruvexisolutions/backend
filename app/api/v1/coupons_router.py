@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.v1.router import (
@@ -21,98 +23,201 @@ from app.core.models_coupons import COUPON_EXPIRY_DAYS, CustomerCouponModel
 
 coupons_router = APIRouter(tags=["CustomerCoupons"])
 
+# Gift Wheel (Men's & Women's custom wheels) is enabled ONLY for salons owned by this account.
+GIFT_WHEEL_DEFAULT_EMAILS = ("outlookgood9@gmail.com",)
+
+# Ordered clockwise matching the approved Men's & Women's wheel artwork.
+# Probabilities are expressed in basis points (sum == 10000 => 100.00%).
+MEN_WHEEL_SLOTS: List[Dict[str, Any]] = [
+    {
+        "slot_id": "men-head-massage",
+        "audience": "men",
+        "code_prefix": "MHEAD",
+        "label": "10 MIN HEAD MASSAGE",
+        "title": "Free 10 Min Head Massage",
+        "condition_text": "Complimentary 10-minute head massage at the studio. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 500,  # 5.00% — lowest probability
+    },
+    {
+        "slot_id": "men-next-50",
+        "audience": "men",
+        "code_prefix": "MNEXT50",
+        "label": "NEXT VISIT 50%",
+        "title": "50% Off Next Visit",
+        "condition_text": "Enjoy 50% off on your next grooming visit within 15 days.",
+        "discount_percent": 0.0,  # Next-visit reward; does not reduce today's booking total
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "men-hair-wash",
+        "audience": "men",
+        "code_prefix": "MWASH",
+        "label": "HAIR WASH",
+        "title": "Complimentary Hair Wash",
+        "condition_text": "Free refreshing hair wash at the studio. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "men-beard",
+        "audience": "men",
+        "code_prefix": "MBEARD",
+        "label": "BEARD",
+        "title": "Complimentary Beard Trim",
+        "condition_text": "Free beard trim & shaping with your visit. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "men-pct-10",
+        "audience": "men",
+        "code_prefix": "M10OFF",
+        "label": "10% OFF",
+        "title": "10% Off Your Booking",
+        "condition_text": "Applies 10% off on today's grooming bill at the studio. Valid 15 days.",
+        "discount_percent": 10.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+]
+
+WOMEN_WHEEL_SLOTS: List[Dict[str, Any]] = [
+    {
+        "slot_id": "women-eyebrow",
+        "audience": "women",
+        "code_prefix": "WBROW",
+        "label": "Free eye brow",
+        "title": "Free Eyebrow Threading",
+        "condition_text": "Complimentary eyebrow threading at the studio. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "women-next-skin-50",
+        "audience": "women",
+        "code_prefix": "WSKIN50",
+        "label": "Next visit skin service 50 % off",
+        "title": "Next Visit Skin Service 50% Off",
+        "condition_text": "Enjoy 50% off any skin service on your next visit within 15 days.",
+        "discount_percent": 0.0,  # Next-visit reward; does not reduce today's booking total
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "women-pct-25",
+        "audience": "women",
+        "code_prefix": "W25OFF",
+        "label": "25%off above 1000",
+        "title": "25% Off Above ₹1,000",
+        "condition_text": "Unlocked on salon bills of ₹1,000 or more. Valid 15 days.",
+        "discount_percent": 25.0,
+        "flat_discount": 0.0,
+        "min_spend": 1000.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+    {
+        "slot_id": "women-gel-polish",
+        "audience": "women",
+        "code_prefix": "WGEL2",
+        "label": "Gel polish free 2 hands",
+        "title": "Free Gel Polish (2 Hands)",
+        "condition_text": "Complimentary gel polish application for both hands. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 500,  # 5.00% — lowest probability
+    },
+    {
+        "slot_id": "women-hair-wash",
+        "audience": "women",
+        "code_prefix": "WWASH",
+        "label": "Hair wash",
+        "title": "Complimentary Hair Wash",
+        "condition_text": "Free refreshing hair wash at the studio. Valid 15 days.",
+        "discount_percent": 0.0,
+        "flat_discount": 0.0,
+        "min_spend": 0.0,
+        "min_services": 0,
+        "weight_bps": 2375,  # 23.75%
+    },
+]
+
 SLOT_DEFINITIONS: Dict[str, Dict[str, Any]] = {
-    "men-pct-15": {
-        "audience": "men",
-        "title": "15% Off Your Booking",
-        "condition_text": "Applies on today's grooming bill at the studio.",
-        "discount_percent": 15.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 0,
-    },
-    "men-free-beard": {
-        "audience": "men",
-        "title": "Free Beard Trim & Styling",
-        "condition_text": "Complimentary with any Haircut booking.",
-        "discount_percent": 0.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 1,
-    },
-    "men-flat-200": {
-        "audience": "men",
-        "title": "Flat ₹200 Off",
-        "condition_text": "Unlocked on bookings of ₹999 or more.",
-        "discount_percent": 0.0,
-        "flat_discount": 200.0,
-        "min_spend": 999.0,
-        "min_services": 0,
-    },
-    "men-free-wash": {
-        "audience": "men",
-        "title": "Free Scalp Massage & Wash",
-        "condition_text": "Complimentary with any Haircut or grooming service.",
-        "discount_percent": 0.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 1,
-    },
-    "men-combo-20": {
-        "audience": "men",
-        "title": "20% Off Combo (2+ Services)",
-        "condition_text": "Add 2 or more services together to unlock 20% off.",
-        "discount_percent": 20.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 2,
-    },
-    "women-pct-15": {
-        "audience": "women",
-        "title": "15% Off Your Booking",
-        "condition_text": "Applies on today's salon bill at the studio.",
-        "discount_percent": 15.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 0,
-    },
-    "women-free-spa": {
-        "audience": "women",
-        "title": "Free Express Hair Spa",
-        "condition_text": "Unlocked on bookings of ₹1,199 or more.",
-        "discount_percent": 0.0,
-        "flat_discount": 0.0,
-        "min_spend": 1199.0,
-        "min_services": 0,
-    },
-    "women-flat-300": {
-        "audience": "women",
-        "title": "Flat ₹300 Off",
-        "condition_text": "Unlocked on bookings of ₹1,500 or more.",
-        "discount_percent": 0.0,
-        "flat_discount": 300.0,
-        "min_spend": 1500.0,
-        "min_services": 0,
-    },
-    "women-free-blow": {
-        "audience": "women",
-        "title": "Free Blowdry & Styling",
-        "condition_text": "Complimentary with any Haircut or Hair Colour.",
-        "discount_percent": 0.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 1,
-    },
-    "women-combo-20": {
-        "audience": "women",
-        "title": "20% Off Combo (2+ Services)",
-        "condition_text": "Add 2 or more services together to unlock 20% off.",
-        "discount_percent": 20.0,
-        "flat_discount": 0.0,
-        "min_spend": 0.0,
-        "min_services": 2,
-    },
+    s["slot_id"]: s for s in (*MEN_WHEEL_SLOTS, *WOMEN_WHEEL_SLOTS)
 }
+
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _allowed_gift_wheel_emails() -> set[str]:
+    raw_env = os.getenv("GIFT_WHEEL_ENABLED_EMAILS", "").strip()
+    if raw_env:
+        return {e.strip().lower() for e in raw_env.split(",") if e.strip()}
+    return {e.lower() for e in GIFT_WHEEL_DEFAULT_EMAILS}
+
+
+def is_gift_wheel_enabled_for_salon(db: Optional[Session], salon: Optional[SalonModel]) -> bool:
+    """Returns True strictly if the salon belongs to an allowlisted Gift Wheel account."""
+    if salon is None:
+        return False
+    allowlist = _allowed_gift_wheel_emails()
+    if not allowlist:
+        return False
+    salon_email = (getattr(salon, "email", None) or "").strip().lower()
+    if salon_email and salon_email in allowlist:
+        return True
+    if db is None:
+        return False
+    matched_user = (
+        db.query(UserModel.id)
+        .filter(
+            UserModel.salon_id == salon.id,
+            UserModel.is_active == True,
+            func.lower(UserModel.email).in_(allowlist),
+        )
+        .first()
+    )
+    return matched_user is not None
+
+
+def pick_weighted_slot(audience: str, roll_override: Optional[int] = None) -> Tuple[int, Dict[str, Any]]:
+    """Selects a wheel slice using basis-point weights summing to 10000 via CSPRNG."""
+    slots = MEN_WHEEL_SLOTS if audience == "men" else WOMEN_WHEEL_SLOTS
+    total_bps = sum(int(s["weight_bps"]) for s in slots)
+    roll = secrets.randbelow(total_bps) if roll_override is None else (roll_override % total_bps)
+    acc = 0
+    for idx, slot in enumerate(slots):
+        acc += int(slot["weight_bps"])
+        if roll < acc:
+            return idx, slot
+    return len(slots) - 1, slots[-1]
+
+
+def _make_coupon_code(prefix: str) -> str:
+    suffix = "".join(_CODE_ALPHABET[secrets.randbelow(len(_CODE_ALPHABET))] for _ in range(4))
+    return f"{prefix}-{suffix}"
 
 
 def _phone_key(raw: Any) -> str:
@@ -142,6 +247,8 @@ def _resolve_public_salon(db: Session, salon_slug: str) -> SalonModel:
         raise HTTPException(status_code=403, detail="This salon is not currently accepting online offers.")
     if not is_salon_operationally_entitled(salon, now=datetime.utcnow()):
         raise HTTPException(status_code=402, detail="Salon subscription or trial is inactive.")
+    if not is_gift_wheel_enabled_for_salon(db, salon):
+        raise HTTPException(status_code=403, detail="Gift wheel offers are not enabled for this salon.")
     return salon
 
 
@@ -183,9 +290,9 @@ def upsert_customer_coupon(
 
     # Always resolve trusted reward terms from server catalogue when slotId matches.
     spec = SLOT_DEFINITIONS.get(slot_id)
-    audience = (spec["audience"] if spec else str(offer.get("audience") or "women")).strip().lower()
-    if audience not in ("men", "women"):
-        audience = "women"
+    if not spec:
+        raise HTTPException(status_code=400, detail="Unrecognized Gift Wheel coupon offer.")
+    audience = spec["audience"]
     claimed_at = _parse_iso_dt(offer.get("claimedAt"), now)
     # Cap expiry strictly to 15 days from claimed_at so client cannot forge longer validity.
     max_expiry = claimed_at + timedelta(days=COUPON_EXPIRY_DAYS)
@@ -200,12 +307,12 @@ def upsert_customer_coupon(
         code=code,
         audience=audience,
         slot_id=slot_id,
-        title=(spec["title"] if spec else str(offer.get("title") or "Salon Gift Coupon"))[:160],
-        condition_text=(spec["condition_text"] if spec else str(offer.get("conditionText") or "")),
-        discount_percent=float(spec["discount_percent"] if spec else 0.0),
-        flat_discount=float(spec["flat_discount"] if spec else 0.0),
-        min_spend=float(spec["min_spend"] if spec else 0.0),
-        min_services=int(spec["min_services"] if spec else 0),
+        title=spec["title"][:160],
+        condition_text=spec["condition_text"],
+        discount_percent=float(spec["discount_percent"]),
+        flat_discount=float(spec["flat_discount"]),
+        min_spend=float(spec["min_spend"]),
+        min_services=int(spec["min_services"]),
         status="expired" if now >= expires_at else "active",
         source="gift_wheel",
         claimed_at=claimed_at,
@@ -217,6 +324,45 @@ def upsert_customer_coupon(
     return row
 
 
+@coupons_router.post("/api/v1/public/salons/{salon_slug}/coupons/spin")
+def spin_public_gift_wheel(
+    salon_slug: str,
+    request: Request,
+    data: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+):
+    """Performs a server-weighted spin for the salon's Men's or Women's Gift Wheel."""
+    _enforce_ip_rate_limit(
+        request,
+        "public_coupon_spin_ip",
+        max_requests=25,
+        window_seconds=600,
+        detail="Too many spin attempts. Please wait a few minutes.",
+    )
+    _resolve_public_salon(db, salon_slug)
+
+    audience = str(data.get("audience") or "women").strip().lower()
+    if audience not in ("men", "women"):
+        raise HTTPException(status_code=400, detail="Audience must be 'men' or 'women'.")
+
+    idx, slot = pick_weighted_slot(audience)
+    now = datetime.utcnow()
+    expires = now + timedelta(days=COUPON_EXPIRY_DAYS)
+    return {
+        "success": True,
+        "index": idx,
+        "offer": {
+            "slotId": slot["slot_id"],
+            "audience": audience,
+            "code": _make_coupon_code(slot["code_prefix"]),
+            "title": slot["title"],
+            "conditionText": slot["condition_text"],
+            "claimedAt": now.isoformat(),
+            "expiresAt": expires.isoformat(),
+        },
+    }
+
+
 @coupons_router.post("/api/v1/public/salons/{salon_slug}/coupons/claim")
 def claim_public_coupon(
     salon_slug: str,
@@ -225,7 +371,13 @@ def claim_public_coupon(
     db: Session = Depends(get_db),
 ):
     """Saves a customer's spun Gift Wheel coupon directly into the salon's Customer CRM."""
-    _enforce_ip_rate_limit(request, "public_coupon_claim_ip", max_requests=25, window_seconds=600, detail="Too many coupon requests. Please wait a few minutes.")
+    _enforce_ip_rate_limit(
+        request,
+        "public_coupon_claim_ip",
+        max_requests=25,
+        window_seconds=600,
+        detail="Too many coupon requests. Please wait a few minutes.",
+    )
     salon = _resolve_public_salon(db, salon_slug)
 
     phone_norm = _phone_key(data.get("customerPhone") or data.get("phone"))
@@ -268,7 +420,13 @@ def lookup_public_coupons(
     db: Session = Depends(get_db),
 ):
     """Returns a customer's saved active & expired coupons for this salon by mobile number."""
-    _enforce_ip_rate_limit(request, "public_coupon_lookup_ip", max_requests=30, window_seconds=600, detail="Too many coupon lookup requests. Please wait a few minutes.")
+    _enforce_ip_rate_limit(
+        request,
+        "public_coupon_lookup_ip",
+        max_requests=30,
+        window_seconds=600,
+        detail="Too many coupon lookup requests. Please wait a few minutes.",
+    )
     salon = _resolve_public_salon(db, salon_slug)
     phone_norm = _phone_key(phone)
     if len(phone_norm) < 10:
@@ -310,33 +468,6 @@ def _find_customer_coupons(db: Session, salon_id: str, customer: CustomerModel):
     )
 
 
-@coupons_router.get("/api/v1/customers/{customer_id}/coupons")
-def list_customer_crm_coupons(
-    customer_id: str,
-    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
-    db: Session = Depends(get_db),
-):
-    """Customer CRM Coupons tab endpoint: returns owned (active), redeemed, and expired coupons."""
-    _, salon = context
-    customer = (
-        db.query(CustomerModel)
-        .filter(CustomerModel.id == customer_id, CustomerModel.salon_id == salon.id)
-        .first()
-    )
-    if not customer:
-        raise HTTPException(status_code=404, detail="Customer not found.")
-
-    rows = _find_customer_coupons(db, salon.id, customer)
-    now = datetime.utcnow()
-    items = [r.to_dict(now) for r in rows]
-    return {
-        "coupons": items,
-        "activeCoupons": [c for c in items if c["status"] == "active"],
-        "expiredCoupons": [c for c in items if c["status"] == "expired"],
-        "redeemedCoupons": [c for c in items if c["status"] == "redeemed"],
-    }
-
-
 def _get_customer_coupon_scoped(
     db: Session,
     salon_id: str,
@@ -364,6 +495,33 @@ def _get_customer_coupon_scoped(
     if not belongs_to_customer:
         raise HTTPException(status_code=404, detail="Coupon not found for this customer.")
     return coupon
+
+
+@coupons_router.get("/api/v1/customers/{customer_id}/coupons")
+def list_customer_crm_coupons(
+    customer_id: str,
+    context: tuple[UserModel, SalonModel] = Depends(get_current_user_and_salon),
+    db: Session = Depends(get_db),
+):
+    """Customer CRM Coupons tab endpoint: returns owned (active), redeemed, and expired coupons."""
+    _, salon = context
+    customer = (
+        db.query(CustomerModel)
+        .filter(CustomerModel.id == customer_id, CustomerModel.salon_id == salon.id)
+        .first()
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found.")
+
+    rows = _find_customer_coupons(db, salon.id, customer)
+    now = datetime.utcnow()
+    items = [r.to_dict(now) for r in rows]
+    return {
+        "coupons": items,
+        "activeCoupons": [c for c in items if c["status"] == "active"],
+        "expiredCoupons": [c for c in items if c["status"] == "expired"],
+        "redeemedCoupons": [c for c in items if c["status"] == "redeemed"],
+    }
 
 
 @coupons_router.post("/api/v1/customers/{customer_id}/coupons/{coupon_id}/redeem")

@@ -1504,8 +1504,11 @@ def serialize_salon_for_role(
         data["isTrialActive"] = True
         data["trialDaysLeft"] = 0
     if db is not None:
+        from app.api.v1.coupons_router import is_gift_wheel_enabled_for_salon
+
         eff_branch = branch_id or resolve_user_branch_id(user, salon.id, db)
         data["effectiveBillingMode"] = resolve_effective_billing_mode(salon, eff_branch, db)
+        data["giftWheelEnabled"] = is_gift_wheel_enabled_for_salon(db, salon)
     if not is_manager_or_admin(user):
         for key in (
             "bankAccountName",
@@ -10411,7 +10414,10 @@ def get_public_salon_profile(
                     "endTime": apt.end_time,
                 })
 
+    from app.api.v1.coupons_router import is_gift_wheel_enabled_for_salon
+
     salon_payload = _serialize_public_salon(salon)
+    salon_payload["giftWheelEnabled"] = is_gift_wheel_enabled_for_salon(db, salon)
     if target_branch:
         salon_payload["chairs"] = target_branch.chairs if target_branch.chairs is not None else salon.chairs
         salon_payload["branch"] = target_branch.name
@@ -10724,20 +10730,24 @@ def create_public_booking(
     db.commit()
     db.refresh(apt)
 
-    # Persist Gift Wheel coupon directly onto Customer CRM record (15-day expiry)
+    # Persist Gift Wheel coupon directly onto Customer CRM record (15-day expiry) only when enabled for this salon
     raw_gift_offer = data.get("giftOffer")
     if isinstance(raw_gift_offer, dict) and str(raw_gift_offer.get("code") or "").strip():
         try:
-            from app.api.v1.coupons_router import upsert_customer_coupon
-
-            upsert_customer_coupon(
-                db,
-                salon_id=salon.id,
-                customer_id=customer.id if customer else None,
-                customer_phone=customer_phone,
-                customer_name=customer_name,
-                offer=raw_gift_offer,
+            from app.api.v1.coupons_router import (
+                is_gift_wheel_enabled_for_salon,
+                upsert_customer_coupon,
             )
+
+            if is_gift_wheel_enabled_for_salon(db, salon):
+                upsert_customer_coupon(
+                    db,
+                    salon_id=salon.id,
+                    customer_id=customer.id if customer else None,
+                    customer_phone=customer_phone,
+                    customer_name=customer_name,
+                    offer=raw_gift_offer,
+                )
         except Exception as coupon_err:
             print(f"[PublicBooking Coupon Save Notice] {coupon_err}")
 
