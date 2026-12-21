@@ -10724,6 +10724,23 @@ def create_public_booking(
     db.commit()
     db.refresh(apt)
 
+    # Persist Gift Wheel coupon directly onto Customer CRM record (15-day expiry)
+    raw_gift_offer = data.get("giftOffer")
+    if isinstance(raw_gift_offer, dict) and str(raw_gift_offer.get("code") or "").strip():
+        try:
+            from app.api.v1.coupons_router import upsert_customer_coupon
+
+            upsert_customer_coupon(
+                db,
+                salon_id=salon.id,
+                customer_id=customer.id if customer else None,
+                customer_phone=customer_phone,
+                customer_name=customer_name,
+                offer=raw_gift_offer,
+            )
+        except Exception as coupon_err:
+            print(f"[PublicBooking Coupon Save Notice] {coupon_err}")
+
     return {
         "success": True,
         "bookingCode": f"RX-{apt.id[-6:].upper()}",

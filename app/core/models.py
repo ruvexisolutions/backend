@@ -2188,6 +2188,7 @@ from .models_consultant import (  # noqa: E402,F401
     SavedHairstyleModel,
     UserPreferenceModel,
 )
+from .models_coupons import CustomerCouponModel  # noqa: E402,F401
 
 
 

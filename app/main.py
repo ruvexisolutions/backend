@@ -505,7 +505,7 @@ def _resolve_expected_alembic_head() -> str:
                 return heads[0]
     except Exception:
         pass
-    return "0013_hair_consultant_tables"
+    return "0014_customer_coupons"
 
 
 EXPECTED_ALEMBIC_HEAD = _resolve_expected_alembic_head()
@@ -654,6 +654,7 @@ from app.api.v1.ai_receptionist_router import ai_receptionist_router
 from app.api.v1.ai_marketing_router import ai_marketing_router
 from app.api.v1.style_studio_router import style_studio_router
 from app.api.v1.consultant_router import consultant_router
+from app.api.v1.coupons_router import coupons_router
 from app.api.v1.membership_router import membership_router
 from app.api.v1.loyalty_router import loyalty_router
 from app.api.v1.payroll_router import payroll_router
@@ -671,6 +672,7 @@ app.include_router(ai_receptionist_router)
 app.include_router(ai_marketing_router, dependencies=[Depends(require_feature_access("ai_suite"))])
 app.include_router(style_studio_router)
 app.include_router(consultant_router)
+app.include_router(coupons_router)
 app.include_router(membership_router, dependencies=[Depends(require_feature_access("memberships_loyalty"))])
 app.include_router(loyalty_router)
 app.include_router(payroll_router, dependencies=[Depends(require_feature_access("payroll_commissions"))])
