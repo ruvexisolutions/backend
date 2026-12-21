@@ -2175,6 +2175,21 @@ class StaffLocationLogModel(Base):
         }
 
 
+from .models_consultant import (  # noqa: E402,F401
+    AnalysisHistoryModel,
+    BarberReportModel,
+    ConsultantUserProfileModel,
+    FacialAnalysisModel,
+    GeneratedPreviewModel,
+    HairAnalysisModel,
+    HairstyleCatalogueModel,
+    HairstyleCustomisationModel,
+    HairstyleRecommendationModel,
+    SavedHairstyleModel,
+    UserPreferenceModel,
+)
+
+
 
 
 
