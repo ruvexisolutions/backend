@@ -12,7 +12,7 @@ import httpx
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Body, Request, status, Query, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Body, Request, status, Query, UploadFile, File, Form
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -4466,6 +4466,7 @@ def staff_geofence_check_in(
 
 @router.post("/staff/me/location-ping", tags=["Staff"])
 def staff_location_ping(
+    background_tasks: BackgroundTasks,
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db),
@@ -4478,9 +4479,28 @@ def staff_location_ping(
     lat, lng = parse_lat_lng(payload.get("latitude"), payload.get("longitude"), required=True)
     acc = parse_accuracy(payload.get("accuracyMeters") if "accuracyMeters" in payload else payload.get("accuracy"))
     br = resolve_branch_for_staff(db, salon.id, linked_st.branch_id or getattr(user, "branch_id", None))
+    was_out = bool(linked_st.status == "out_of_bounds" or linked_st.left_geofence_at is not None)
+    was_clocked_in = bool(linked_st.is_clocked_in)
     is_inside, dist_m, gf_cfg = apply_location_ping(db, salon, br, linked_st, lat, lng, acc)
     db.commit()
     db.refresh(linked_st)
+    if was_clocked_in and not is_inside and not was_out:
+        from app.services.push_service import create_and_dispatch_notification
+
+        radius_m = int(gf_cfg.get("radiusMeters") or 100)
+        background_tasks.add_task(
+            create_and_dispatch_notification,
+            salon_id=salon.id,
+            branch_id=linked_st.branch_id or getattr(user, "branch_id", None),
+            notification_type="geofence_exit",
+            title=f"{linked_st.name} left the salon radius",
+            body=f"{round(dist_m)}m away (limit {radius_m}m). Billing is paused until return.",
+            target_roles=["SALON_MANAGER"],
+            target_user_id=user.id,
+            data={"staffId": linked_st.id, "route": "staff", "distanceMeters": str(round(dist_m))},
+            dedupe_key=f"geofence_exit:{linked_st.id}",
+            dedupe_window_minutes=15,
+        )
     return {
         "isInside": is_inside,
         "distanceMeters": dist_m,
@@ -4938,6 +4958,7 @@ def update_inventory(
 @router.post("/inventory/{item_id}/adjust-stock", tags=["Inventory"])
 def adjust_stock(
     item_id: str,
+    background_tasks: BackgroundTasks,
     payload: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_operational_manager),
     db: Session = Depends(get_db)
@@ -4952,14 +4973,18 @@ def adjust_stock(
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
 
+    from app.services.push_service import queue_low_stock_alert_if_crossed, stock_percentage_for_item
+
     prev_stock = int(item.current_stock or 0)
     if not item.baseline_stock or int(item.baseline_stock or 0) <= 0:
         min_thr_fallback = int(item.min_threshold or 0)
         item.baseline_stock = max(prev_stock, min_thr_fallback * 4 if min_thr_fallback > 0 and prev_stock <= min_thr_fallback else prev_stock)
+    prev_pct = stock_percentage_for_item(item, prev_stock)
     item.current_stock = max(0, prev_stock + change)
     if change > 0:
         item.last_restocked = datetime.utcnow().strftime("%Y-%m-%d")
         item.baseline_stock = max(int(item.baseline_stock or 0), int(item.current_stock or 0))
+    new_pct = stock_percentage_for_item(item, int(item.current_stock or 0))
 
     ledger = InventoryLedgerModel(
         salon_id=salon.id,
@@ -4974,6 +4999,17 @@ def adjust_stock(
     db.add(ledger)
     db.commit()
     db.refresh(item)
+    queue_low_stock_alert_if_crossed(
+        salon_id=salon.id,
+        item_id=item.id,
+        item_name=item.name,
+        prev_pct=prev_pct,
+        new_pct=new_pct,
+        new_stock=int(item.current_stock or 0),
+        unit=str(item.unit or "pcs"),
+        branch_id=getattr(item, "branch_id", None) or None,
+        background_tasks=background_tasks,
+    )
     return item.to_dict()
 
 
@@ -5684,6 +5720,7 @@ def get_invoice_by_id(
 @router.post("/invoices", tags=["Invoices"])
 def create_invoice(
     request: Request,
+    background_tasks: BackgroundTasks,
     data: Dict[str, Any] = Body(...),
     context: tuple[UserModel, SalonModel] = Depends(require_trial_or_active_subscription),
     db: Session = Depends(get_db)
@@ -6362,8 +6399,11 @@ def create_invoice(
                 )
 
         # Atomically deduct retail inventory and service consumable material, and log in inventory ledger
+        from app.services.push_service import queue_low_stock_alert_if_crossed, stock_percentage_for_item
+        _low_stock_alerts: List[Dict[str, Any]] = []
         for inv_item, qty in product_deductions:
             prev_stock = int(inv_item.current_stock or 0)
+            prev_pct = stock_percentage_for_item(inv_item, prev_stock)
             updated_inv = db.query(InventoryModel).filter(
                 InventoryModel.id == inv_item.id,
                 InventoryModel.salon_id == salon_id,
@@ -6378,6 +6418,17 @@ def create_invoice(
             if not inv_item.baseline_stock or int(inv_item.baseline_stock or 0) <= 0:
                 inv_item.baseline_stock = prev_stock
                 db.flush()
+            new_pct = stock_percentage_for_item(inv_item, int(inv_item.current_stock or 0))
+            if prev_pct >= 30 and new_pct < 30:
+                _low_stock_alerts.append({
+                    "item_id": inv_item.id,
+                    "item_name": inv_item.name,
+                    "prev_pct": prev_pct,
+                    "new_pct": new_pct,
+                    "new_stock": int(inv_item.current_stock or 0),
+                    "unit": str(inv_item.unit or "pcs"),
+                    "branch_id": getattr(inv_item, "branch_id", None) or effective_branch_id or None,
+                })
             db.add(InventoryLedgerModel(
                 salon_id=salon_id,
                 item_id=inv_item.id,
@@ -6391,6 +6442,7 @@ def create_invoice(
 
         for srv, stock_item, qty_to_deduct in service_consumables:
             prev_stock = int(stock_item.current_stock or 0)
+            prev_pct = stock_percentage_for_item(stock_item, prev_stock)
             updated_inv = db.query(InventoryModel).filter(
                 InventoryModel.id == stock_item.id,
                 InventoryModel.salon_id == salon_id,
@@ -6405,6 +6457,17 @@ def create_invoice(
             if not stock_item.baseline_stock or int(stock_item.baseline_stock or 0) <= 0:
                 stock_item.baseline_stock = prev_stock
                 db.flush()
+            new_pct = stock_percentage_for_item(stock_item, int(stock_item.current_stock or 0))
+            if prev_pct >= 30 and new_pct < 30:
+                _low_stock_alerts.append({
+                    "item_id": stock_item.id,
+                    "item_name": stock_item.name,
+                    "prev_pct": prev_pct,
+                    "new_pct": new_pct,
+                    "new_stock": int(stock_item.current_stock or 0),
+                    "unit": str(stock_item.unit or "pcs"),
+                    "branch_id": getattr(stock_item, "branch_id", None) or effective_branch_id or None,
+                })
             db.add(InventoryLedgerModel(
                 salon_id=salon_id,
                 item_id=stock_item.id,
@@ -6455,6 +6518,33 @@ def create_invoice(
                 return existing_inv.to_dict()
         raise
     db.refresh(invoice)
+
+    # Queue low-stock (<30%) & opt-in invoice_created push notifications outside DB commit latency
+    try:
+        from app.services.push_service import create_and_dispatch_notification, queue_low_stock_alert_if_crossed
+
+        for alert in locals().get("_low_stock_alerts", []):
+            queue_low_stock_alert_if_crossed(
+                salon_id=salon_id,
+                background_tasks=background_tasks,
+                **alert,
+            )
+        if invoice.status == "paid":
+            background_tasks.add_task(
+                create_and_dispatch_notification,
+                salon_id=salon_id,
+                branch_id=effective_branch_id or None,
+                notification_type="invoice_created",
+                title=f"New bill #{invoice.invoice_number}",
+                body=f"₹{float(invoice.grand_total or 0):,.0f} • {invoice.customer_name} ({invoice.payment_method})",
+                target_roles=["SALON_MANAGER"],
+                data={"invoiceId": invoice.id, "route": "overview"},
+                dedupe_key=f"invoice:{invoice.id}",
+                dedupe_window_minutes=60,
+                exclude_user_id=user.id if user else None,
+            )
+    except Exception:
+        pass
 
     # Non-blocking queue of digital invoice / payment confirmation via Salon's own WhatsApp connection
     if invoice.status == "paid" and invoice.customer_phone:
@@ -10610,6 +10700,7 @@ def _resolve_public_branch(
 def create_public_booking(
     salon_slug: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     data: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
@@ -10729,6 +10820,36 @@ def create_public_booking(
     db.add(apt)
     db.commit()
     db.refresh(apt)
+
+    try:
+        from app.services.push_service import create_and_dispatch_notification
+
+        target_staff_user = None
+        if staff_id_val:
+            st_rec = db.query(StaffModel).filter(StaffModel.id == staff_id_val, StaffModel.salon_id == salon.id).first()
+            if st_rec and st_rec.email:
+                u_rec = (
+                    db.query(UserModel)
+                    .filter(UserModel.salon_id == salon.id, func.lower(UserModel.email) == st_rec.email.lower())
+                    .first()
+                )
+                if u_rec:
+                    target_staff_user = u_rec.id
+        background_tasks.add_task(
+            create_and_dispatch_notification,
+            salon_id=salon.id,
+            branch_id=stored_branch_id or None,
+            notification_type="new_booking",
+            title=f"New online booking: {customer_name}",
+            body=f"{service_names} • {date_val} at {raw_start}",
+            target_roles=["SALON_MANAGER", "SALON_RECEPTIONIST"],
+            target_user_id=target_staff_user,
+            data={"appointmentId": apt.id, "route": "appointments"},
+            dedupe_key=f"booking:{apt.id}",
+            dedupe_window_minutes=60,
+        )
+    except Exception:
+        pass
 
     # Persist Gift Wheel coupon directly onto Customer CRM record (15-day expiry) only when enabled for this salon
     raw_gift_offer = data.get("giftOffer")

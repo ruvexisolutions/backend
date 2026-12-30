@@ -16,6 +16,8 @@ env/
 
 # Environment variables — NEVER commit secrets
 .env
+*firebase-adminsdk*.json
+google-services.json
 
 # SQLite local DB
 *.db

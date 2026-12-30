@@ -22,3 +22,4 @@ google-genai>=1.0.0
 python-multipart>=0.0.9
 reportlab>=4.0.0
 numpy>=1.26.0
+firebase-admin>=6.5.0

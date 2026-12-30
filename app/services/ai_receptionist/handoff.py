@@ -46,6 +46,23 @@ def trigger_human_handoff(
         )
     )
     db.flush()
+    if actor_type != "staff":
+        try:
+            from app.services.push_service import create_and_dispatch_notification
+
+            create_and_dispatch_notification(
+                salon_id=conv.salon_id,
+                notification_type="ai_handoff",
+                title="AI Receptionist handoff requested",
+                body=conv.handoff_reason,
+                target_roles=["SALON_MANAGER", "SALON_RECEPTIONIST"],
+                data={"conversationId": conv.id, "route": "ai_receptionist"},
+                dedupe_key=f"ai_handoff:{conv.id}",
+                dedupe_window_minutes=15,
+                db=db,
+            )
+        except Exception:
+            pass
     return conv
 
 
